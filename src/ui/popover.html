@@ -183,7 +183,7 @@ function render() {
   } else {
     const cmax = Math.max(1, ...D.categories.map(c => c.size));
     h = '<div class="cats">' + D.categories.map(c => `<div class="cat" data-catgo="${c.key}">
-      <div class="cl">${c.emoji} ${esc(c.label)}</div><div class="cs">${esc(c.size_text)}</div><div class="cn">${c.count} caches</div>
+      <div class="cl">${c.emoji} ${esc(c.label)}</div><div class="cs">${esc(c.size_text)}</div><div class="cn">${c.count} cache${c.count === 1 ? "" : "s"}</div>
       <div class="cb"><div style="width:${(c.size / cmax * 100).toFixed(1)}%"></div></div></div>`).join('') + '</div>';
   }
   $('list').innerHTML = h || `<div class="empty">${D.scanning ? 'Scanning your disk…' : 'Nothing here. 🎉'}</div>`;

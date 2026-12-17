@@ -1,8 +1,10 @@
-<p align="center"><img src="docs/icon.png" width="128" alt="devblob icon"></p>
+<p align="center"><img src="assets/icon.png" width="128" alt="devblob icon"></p>
 
 <h1 align="center">devblob</h1>
 
 <p align="center"><b>Find, watch and delete every developer cache on your Mac</b>, from the menu bar, a live Dock icon, a desktop widget or the command line.<br>One Rust binary does all of it.</p>
+
+<p align="center"><img src="assets/hero.png" alt="devblob: menu bar dashboard, live Dock icon and CLI"></p>
 
 ---
 
@@ -10,21 +12,26 @@
 Xcode DerivedData, Gradle caches… they pile up quietly until the disk is full. devblob knows where every one of them lives,
 measures them all in seconds, keeps the result live with file system events, and deletes the one you pick with a single click.
 
-```
-$ devblob tree -n 2
-devblob  92.4 GB reclaimable in 169 caches · disk 279 MB free of 494 GB (99% used) · scanned just now in 16.6s
+## Screenshots
 
-├─   39.6 GB  ██████████  ~/projects/proximity-product
-│   ├─   39.1 GB  🔨 build                         3ace80d7
-│   ├─    474 MB  🐍 py/.venv [caution]            4bfedab3
-│   └─   12.0 MB  📦 node_modules                  b68772d9
-└─   34.7 GB  ████████▊   Global caches
-    ├─    7.1 GB  📦 Bun install cache             661970b9
-    ├─    4.3 GB  🔨 xmake installed packages [caution]
-    ├─    2.0 GB  🦀 Cargo registry (unpacked sources)
-    ├─    821 MB  🦀 rustup toolchain · 1.97.0-aarch64-apple-darwin [caution]
-    └─   75.8 MB  ✳️ xlang compiler (xlc) · v1.0.0-rc.11 [caution]
-```
+<table>
+  <tr>
+    <td width="33%"><img src="assets/dashboard-largest.png" alt="Largest caches, one-click delete"></td>
+    <td width="33%"><img src="assets/dashboard-projects.png" alt="Caches grouped by project"></td>
+    <td width="33%"><img src="assets/dashboard-categories.png" alt="Caches by tool category"></td>
+  </tr>
+  <tr>
+    <td align="center"><b>Largest</b><br><sub>biggest caches first, select and delete in one click</sub></td>
+    <td align="center"><b>Projects</b><br><sub>every repo with its <code>target/</code>, <code>build/</code>, <code>node_modules</code></sub></td>
+    <td align="center"><b>Categories</b><br><sub>Rust, Node, xmake, C/C++, .NET, Xcode, Homebrew…</sub></td>
+  </tr>
+  <tr>
+    <td colspan="2"><img src="assets/cli.png" alt="devblob CLI"></td>
+    <td align="center"><img src="assets/icon.png" width="160" alt="Live Dock icon"><br><b>Live Dock icon</b><br><sub>disk gauge + reclaimable share, redrawn while scanning</sub></td>
+  </tr>
+</table>
+
+<sub>Screenshots use a demo data set.</sub>
 
 ## Features
 
@@ -175,7 +182,7 @@ logs in `~/Library/Logs/devblob/`.
 ## Releases
 
 Conventional commits on `main` drive [release-please](https://github.com/googleapis/release-please): it keeps a release
-PR open with the changelog and version bump; merging it tags the release, and CI attaches a universal, signed
+PR open with the changelog and version bump; merging it tags the release, and the release workflow attaches a universal, signed
 `DevBlob-<version>-macos.zip`, a CLI tarball and checksums. Builds are ad-hoc signed; set `CODESIGN_IDENTITY` for a
 Developer ID build.
 
