@@ -1,230 +1,588 @@
 <!doctype html>
-<html>
+<html lang="en">
 <head>
 <meta charset="utf-8">
+<title>devblob</title>
 <style>
   :root {
-    --bg: rgba(22, 24, 32, 0.96);
-    --line: rgba(255, 255, 255, 0.08);
-    --text: #eef1f8;
-    --dim: #8a90a2;
-    --accent: #5eead4;
-    --warn: #fbbf24;
-    --danger: #f87171;
-    --chip: rgba(255, 255, 255, 0.06);
+    color-scheme: dark;
+    --bg: #161820; --raised: #1f222c; --hover: #1c1f29; --selected: #17302f; --selected-hover: #1b3837;
+    --line: #2a2e3a; --line-strong: #3b4150;
+    --text: #eef1f8; --dim: #9aa1b4;
+    --accent: #5eead4; --accent-ink: #06231f; --warn: #fbbf24; --danger: #fca5a5; --danger-bg: #7f1d1d;
+    --ease: cubic-bezier(.22, 1, .36, 1);
+    --cols-cache: 34px minmax(0, 1fr) 96px 92px 76px;
+    --cols-git: 26px minmax(0, 1fr) 116px 92px 78px 92px;
   }
   * { box-sizing: border-box; }
   html, body { margin: 0; height: 100%; background: transparent; overflow: hidden; }
-  body { font: 13px/1.35 -apple-system, BlinkMacSystemFont, "SF Pro Text", sans-serif; color: var(--text); -webkit-user-select: none; cursor: default; }
-  .panel { position: absolute; inset: 6px; background: var(--bg); border: 1px solid var(--line); border-radius: 14px; display: flex; flex-direction: column; overflow: hidden; box-shadow: 0 18px 40px rgba(0,0,0,.45); }
-  header { padding: 14px 16px 10px; border-bottom: 1px solid var(--line); }
-  .top { display: flex; align-items: baseline; gap: 10px; }
-  .big { font-size: 28px; font-weight: 700; letter-spacing: -0.5px; color: var(--accent); font-variant-numeric: tabular-nums; }
-  .sub { color: var(--dim); font-size: 12px; }
-  .grow { flex: 1; }
-  button { font: inherit; color: var(--text); background: var(--chip); border: 1px solid var(--line); border-radius: 7px; padding: 4px 9px; cursor: pointer; }
-  button:hover { background: rgba(255,255,255,.12); }
-  button.danger { background: rgba(248,113,113,.16); border-color: rgba(248,113,113,.35); color: #fecaca; }
-  button.danger:hover { background: rgba(248,113,113,.3); }
-  button:disabled { opacity: .4; cursor: default; }
-  .disk { margin-top: 10px; height: 8px; border-radius: 4px; background: rgba(255,255,255,.08); overflow: hidden; display: flex; }
-  .disk .used { background: #4ade80; }
-  .disk .used.hot { background: var(--warn); }
-  .disk .used.crit { background: var(--danger); }
-  .disk .recl { background: var(--accent); }
-  .legend { display: flex; gap: 12px; margin-top: 6px; font-size: 11px; color: var(--dim); }
-  .legend i { display: inline-block; width: 8px; height: 8px; border-radius: 2px; margin-right: 4px; vertical-align: -1px; }
-  nav { display: flex; gap: 6px; padding: 10px 16px 8px; align-items: center; }
-  nav .tab { background: transparent; border-color: transparent; color: var(--dim); }
-  nav .tab.on { background: var(--chip); border-color: var(--line); color: var(--text); }
-  input.search { flex: 1; min-width: 0; background: rgba(0,0,0,.25); border: 1px solid var(--line); color: var(--text); border-radius: 7px; padding: 4px 8px; font: inherit; outline: none; }
-  input.search:focus { border-color: rgba(94,234,212,.5); }
-  .chips { display: flex; gap: 5px; padding: 0 16px 8px; flex-wrap: wrap; }
-  .chip { font-size: 11px; padding: 2px 8px; border-radius: 10px; background: var(--chip); border: 1px solid transparent; color: var(--dim); cursor: pointer; }
-  .chip.on { border-color: rgba(94,234,212,.5); color: var(--text); }
-  main { flex: 1; overflow-y: auto; padding: 0 8px 8px; }
+  body { font: 13px/1.35 -apple-system, BlinkMacSystemFont, "SF Pro Text", sans-serif; color: var(--text); -webkit-user-select: none; user-select: none; cursor: default; }
+  ::selection { background: var(--accent); color: var(--accent-ink); }
+  :focus { outline: none; }
+  :focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
+  svg { width: 15px; height: 15px; fill: none; stroke: currentColor; stroke-width: 1.5; stroke-linecap: round; stroke-linejoin: round; display: block; }
+  button, select, input { font: inherit; color: inherit; }
+  button { background: none; border: 0; padding: 0; cursor: pointer; }
+  button:disabled { opacity: .45; cursor: default; }
+
+  .panel { position: absolute; inset: 6px 10px 16px; background: var(--bg); border: 1px solid var(--line); border-radius: 13px; display: flex; flex-direction: column; overflow: hidden; box-shadow: 0 6px 12px rgba(0, 0, 0, .4); }
+
+  header { padding: 13px 10px 0 16px; }
+  .summary { display: flex; align-items: center; gap: 4px; }
+  .summary p { margin: 0; flex: 1; color: var(--dim); }
+  .summary b { color: var(--text); font-size: 17px; font-weight: 650; font-variant-numeric: tabular-nums; margin-right: 2px; }
+  .icon { width: 28px; height: 28px; display: grid; place-items: center; border-radius: 7px; color: var(--dim); flex: none; }
+  .icon:hover:not(:disabled) { background: var(--raised); color: var(--text); }
+  .icon.del:hover { background: var(--danger-bg); color: #fff; }
+  .busy svg { animation: spin 1s linear infinite; }
+  @keyframes spin { to { transform: rotate(360deg); } }
+  .disk { height: 4px; margin: 9px 6px 0 0; border-radius: 2px; background: var(--line); overflow: hidden; display: flex; }
+  .disk span { background: var(--line-strong); transition: width .32s var(--ease); }
+  .disk span + span { background: var(--accent); }
+  .disk.low span:first-child { background: #b4801a; }
+
+  nav { display: flex; align-items: center; gap: 2px; padding: 12px 16px 0 10px; border-bottom: 1px solid var(--line); }
+  .tab { padding: 6px 8px 9px; color: var(--dim); font-weight: 550; position: relative; border-radius: 6px 6px 0 0; }
+  .tab:hover { color: var(--text); }
+  .tab[aria-selected=true] { color: var(--text); }
+  .tab[aria-selected=true]::after { content: ""; position: absolute; inset: auto 8px -1px; height: 2px; background: var(--accent); transform-origin: left; }
+  .tab span { color: var(--dim); font-weight: 400; margin-left: 4px; font-variant-numeric: tabular-nums; }
+  .search { margin: 0 0 7px auto; width: 200px; position: relative; }
+  .search svg { position: absolute; left: 8px; top: 7px; width: 13px; height: 13px; color: var(--dim); pointer-events: none; }
+  .search input { width: 100%; height: 27px; padding: 0 8px 0 27px; background: var(--raised); border: 1px solid var(--line); border-radius: 7px; caret-color: var(--accent); -webkit-user-select: text; user-select: text; }
+  .search input::placeholder { color: var(--dim); }
+  .search input::-webkit-search-cancel-button { display: none; }
+
+  .tools { display: flex; align-items: center; gap: 6px; padding: 9px 16px; min-height: 45px; }
+  .tools .say { color: var(--dim); margin-right: 2px; }
+  .tools .say:not(:first-child) { margin-left: auto; }
+  .pill { height: 26px; padding: 0 10px; border: 1px solid var(--line); border-radius: 7px; }
+  .pill:hover { border-color: var(--line-strong); background: var(--raised); }
+  .pill[aria-pressed=true] { background: var(--raised); border-color: var(--accent); }
+  .pill span { color: var(--dim); margin-left: 3px; font-variant-numeric: tabular-nums; }
+  .pick { position: relative; }
+  .pick select { appearance: none; -webkit-appearance: none; height: 26px; max-width: 190px; padding: 0 26px 0 10px; background: none; border: 1px solid var(--line); border-radius: 7px; cursor: pointer; text-overflow: ellipsis; }
+  .pick select:hover { border-color: var(--line-strong); }
+  .pick svg { position: absolute; right: 8px; top: 7px; width: 12px; height: 12px; color: var(--dim); pointer-events: none; }
+
+  .row, .head { display: grid; align-items: center; column-gap: 8px; padding: 0 16px 0 10px; }
+  .cache { grid-template-columns: var(--cols-cache); }
+  .git { grid-template-columns: var(--cols-git); }
+  .head { height: 26px; border-bottom: 1px solid var(--line); color: var(--dim); font-size: 12px; padding-right: 24px; flex: none; }
+  .head button { color: inherit; justify-self: start; display: flex; align-items: center; gap: 3px; height: 22px; }
+  .head .box, .head .box:hover { justify-self: center; display: grid; gap: 0; height: 16px; color: var(--accent-ink); }
+  .head button:hover,.head [aria-sort] button { color: var(--text); }
+  .head div svg { width: 9px; height: 9px; }
+  .head [aria-sort=ascending] svg { transform: rotate(180deg); }
+  .num { text-align: right; font-variant-numeric: tabular-nums; }
+  .head .num button { margin-left: auto; }
+
+  main { flex: 1; overflow-y: auto; overflow-x: hidden; scrollbar-gutter: stable; padding-bottom: 47px; scroll-padding-bottom: 47px; }
+  main:focus-visible { outline: none; }
   main::-webkit-scrollbar { width: 8px; }
-  main::-webkit-scrollbar-thumb { background: rgba(255,255,255,.12); border-radius: 4px; }
-  .row { display: grid; grid-template-columns: 18px 22px 1fr auto 28px; gap: 8px; align-items: center; padding: 7px 8px; border-radius: 8px; transition: background .12s, opacity .25s, transform .25s; }
-  .row:hover { background: rgba(255,255,255,.05); }
-  .row.gone { opacity: 0; transform: translateX(30px); }
-  .row .emoji { font-size: 15px; text-align: center; }
-  .row .name { font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-  .row .meta { color: var(--dim); font-size: 11px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-  .row .size { font-variant-numeric: tabular-nums; font-weight: 600; text-align: right; }
-  .row .bar { grid-column: 3 / 5; height: 3px; border-radius: 2px; background: rgba(255,255,255,.06); margin-top: -3px; }
-  .row .bar > div { height: 100%; border-radius: 2px; background: linear-gradient(90deg, #5eead4, #818cf8); }
-  .tag { font-size: 10px; padding: 0 5px; border-radius: 4px; margin-left: 6px; font-weight: 500; vertical-align: 1px; }
-  .tag.caution { color: var(--warn); background: rgba(251,191,36,.12); }
-  .tag.reportonly { color: #c4b5fd; background: rgba(196,181,253,.12); }
-  .trash { width: 26px; height: 26px; padding: 0; display: grid; place-items: center; background: transparent; border-color: transparent; color: var(--dim); }
-  .row:hover .trash { color: #fecaca; background: rgba(248,113,113,.16); }
-  .trash svg { width: 14px; height: 14px; }
-  input[type=checkbox] { accent-color: var(--accent); margin: 0; }
-  .group { margin-top: 6px; }
-  .ghead { display: grid; grid-template-columns: 14px 1fr auto auto; gap: 8px; align-items: center; padding: 7px 8px; border-radius: 8px; cursor: pointer; }
-  .ghead:hover { background: rgba(255,255,255,.05); }
-  .ghead .caret { color: var(--dim); transition: transform .15s; font-size: 10px; }
-  .group.open .caret { transform: rotate(90deg); }
-  .ghead .gname { font-weight: 700; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-  .ghead .gsub { color: var(--dim); font-size: 11px; font-weight: 400; margin-left: 6px; }
-  .gbody { display: none; padding-left: 14px; border-left: 1px solid var(--line); margin-left: 14px; }
-  .group.open .gbody { display: block; }
-  .cats { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; padding: 4px 8px; }
-  .cat { padding: 10px 12px; border-radius: 10px; background: rgba(255,255,255,.04); border: 1px solid var(--line); cursor: pointer; }
-  .cat:hover { background: rgba(255,255,255,.08); }
-  .cat .cl { font-weight: 600; }
-  .cat .cs { font-size: 18px; font-weight: 700; margin-top: 4px; font-variant-numeric: tabular-nums; }
-  .cat .cn { color: var(--dim); font-size: 11px; }
-  .cat .cb { height: 4px; border-radius: 2px; background: rgba(255,255,255,.08); margin-top: 8px; overflow: hidden; }
-  .cat .cb > div { height: 100%; background: var(--accent); }
-  footer { border-top: 1px solid var(--line); padding: 9px 16px; display: flex; gap: 8px; align-items: center; font-size: 12px; color: var(--dim); }
-  .empty { text-align: center; color: var(--dim); padding: 40px 20px; }
-  .spin { display: inline-block; width: 10px; height: 10px; border: 2px solid rgba(94,234,212,.3); border-top-color: var(--accent); border-radius: 50%; animation: s 0.8s linear infinite; vertical-align: -1px; margin-right: 5px; }
-  @keyframes s { to { transform: rotate(360deg); } }
-  .toast { position: absolute; left: 50%; bottom: 58px; transform: translateX(-50%) translateY(20px); background: #0f766e; color: white; padding: 7px 14px; border-radius: 18px; font-weight: 600; opacity: 0; transition: all .25s; pointer-events: none; }
-  .toast.show { opacity: 1; transform: translateX(-50%) translateY(0); }
+  main::-webkit-scrollbar-thumb { background: var(--line-strong); border-radius: 4px; border: 2px solid var(--bg); }
+  .row { min-height: 44px; position: relative; content-visibility: auto; contain-intrinsic-size: auto 44px; }
+  .row:hover { background: var(--hover); }
+  .row[aria-selected=true] { background: var(--selected); }
+  .row[aria-selected=true]:hover { background: var(--selected-hover); }
+  main:focus-visible .row.cur { box-shadow: inset 0 0 0 2px var(--accent); }
+  .row.sub { padding-left: 34px; }
+  .what { min-width: 0; }
+  .what div { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .what .n { font-weight: 550; }
+  .what .p { color: var(--dim); font-size: 12px; }
+  .cell { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; color: var(--dim); }
+  .size { font-weight: 600; }
+  .tag { font-weight: 450; font-size: 12px; margin-left: 6px; color: var(--warn); }
+  .tag.kind { color: var(--dim); }
+  .sect { margin: 0; padding: 18px 16px 6px; font-size: 12px; font-weight: 550; color: var(--dim); }
+  .acts { display: none; position: absolute; right: 96px; top: 8px; background: inherit; width: 96px; justify-content: flex-end; }
+  .git .acts { right: 8px; width: 118px; }
+  .row:hover .acts, main:focus-visible .row.cur .acts { display: flex; }
+  .row:hover, main:focus-visible .row.cur { background-color: var(--hover); }
+  .row[aria-selected=true]:hover, main:focus-visible .row.cur[aria-selected=true] { background-color: var(--selected-hover); }
+
+  .box { width: 16px; height: 16px; border: 1.5px solid #6b7285; border-radius: 5px; justify-self: center; display: grid; place-items: center; color: var(--accent-ink); transition: background-color .12s, border-color .12s; }
+  .box svg { width: 11px; height: 11px; stroke-width: 2.4; opacity: 0; transform: scale(.6); transition: opacity .12s, transform .12s var(--ease); }
+  .box.on, .box.some { background: var(--accent); border-color: var(--accent); }
+  .box.on .yes, .box.some .mix { opacity: 1; transform: none; }
+  .box svg { grid-area: 1 / 1; }
+  .lock { justify-self: center; color: var(--dim); }
+  .chev { width: 24px; height: 24px; display: grid; place-items: center; color: var(--dim); border-radius: 6px; justify-self: center; }
+  button.chev:hover { background: var(--raised); color: var(--text); }
+  .chev svg { width: 11px; height: 11px; transition: transform .15s var(--ease); }
+  .open > .chev svg, .open .chev svg { transform: rotate(90deg); }
+  .group { grid-template-columns: 34px 20px minmax(0, 1fr) 96px 76px; }
+
+  .warn { color: var(--warn); }
+  .up { color: var(--accent); }
+  .detail { padding: 2px 16px 12px 44px; display: grid; gap: 10px; background: var(--hover); }
+  .detail h3 { margin: 6px 0 2px; font-size: 12px; font-weight: 600; color: var(--dim); }
+  .detail ul { margin: 0; padding: 0; list-style: none; }
+  .detail li { display: grid; grid-template-columns: 64px minmax(0, 1fr) auto; gap: 8px; line-height: 20px; }
+  .detail li span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; -webkit-user-select: text; user-select: text; }
+  .detail code { font: 11.5px/20px ui-monospace, "SF Mono", Menlo, monospace; color: var(--dim); }
+  .detail p { margin: 6px 0 0; }
+  .detail .more, .detail time { color: var(--dim); }
+
+  .empty { padding: 64px 40px; text-align: center; color: var(--dim); }
+  .empty b { display: block; color: var(--text); font-size: 15px; margin-bottom: 4px; }
+
+  footer { border-top: 1px solid var(--line); min-height: 47px; padding: 9px 16px; display: flex; align-items: center; gap: 8px; color: var(--dim); background: var(--bg); position: absolute; inset: auto 0 0; transform: translateY(100%); visibility: hidden; transition: transform .16s var(--ease), visibility 0s .16s; }
+  footer.shown { transform: none; visibility: visible; transition: transform .24s var(--ease); }
+  footer p { margin: 0; flex: 1; min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  footer b { color: var(--text); font-weight: 600; font-variant-numeric: tabular-nums; }
+  .btn { height: 28px; padding: 0 12px; border-radius: 7px; border: 1px solid var(--line-strong); color: var(--text); font-weight: 550; flex: none; }
+  .btn:hover { background: var(--raised); }
+  .btn.del { background: var(--danger-bg); border-color: #a32b2b; color: #fff; }
+  .btn.del:hover { background: #991f1f; }
+  .btn.main { background: var(--accent); border-color: var(--accent); color: var(--accent-ink); }
+  .btn.main:hover { background: #8af3e1; }
+  kbd { font: inherit; font-size: 12px; opacity: .75; margin-left: 5px; }
+  .left { position: absolute; inset: -1px 0 auto; height: 2px; background: var(--accent); transform-origin: left; }
+  .toast { position: absolute; left: 50%; bottom: 58px; max-width: calc(100% - 48px); padding: 8px 14px; border-radius: 9px; background: var(--text); color: #161820; font-weight: 550; box-shadow: 0 6px 16px rgba(0, 0, 0, .45); opacity: 0; transform: translate(-50%, 8px); transition: opacity .2s var(--ease), transform .2s var(--ease); pointer-events: none; -webkit-user-select: text; user-select: text; }
+  .toast.show { opacity: 1; transform: translate(-50%, 0); pointer-events: auto; }
+  @media (prefers-reduced-motion: reduce) { .disk span, .chev svg, .box svg, footer, footer.shown { transition: none; } .toast { transition: opacity .2s; transform: translate(-50%, 0); } .busy svg { animation-duration: 3s; } .left { display: none; } }
 </style>
 </head>
 <body>
+<svg width="0" height="0" style="position:absolute" aria-hidden="true">
+  <symbol id="i-scan" viewBox="0 0 16 16"><path d="M13.5 8a5.5 5.5 0 1 1-1.6-3.9M13.5 2v3h-3"/></symbol>
+  <symbol id="i-more" viewBox="0 0 16 16"><path d="M3.5 8h.01M8 8h.01M12.5 8h.01" stroke-width="2.4"/></symbol>
+  <symbol id="i-find" viewBox="0 0 16 16"><path d="M7 12A5 5 0 1 0 7 2a5 5 0 0 0 0 10zM10.7 10.7 14 14"/></symbol>
+  <symbol id="i-down" viewBox="0 0 16 16"><path d="m3.5 6 4.500 4.500L12.500 6"/></symbol>
+  <symbol id="i-right" viewBox="0 0 16 16"><path d="m6 3.500 4.500 4.500L6 12.500"/></symbol>
+  <symbol id="i-check" viewBox="0 0 16 16"><path d="m3 8.500 3.500 3.500L13 4.500"/></symbol>
+  <symbol id="i-minus" viewBox="0 0 16 16"><path d="M3.500 8h9"/></symbol>
+  <symbol id="i-trash" viewBox="0 0 16 16"><path d="M2.500 4h11M6 4V2.500h4V4M4 4l.7 9.500h6.600L12 4M6.800 6.500v4.500M9.200 6.500v4.500"/></symbol>
+  <symbol id="i-folder" viewBox="0 0 16 16"><path d="M2 4.500V12a1 1 0 0 0 1 1h10a1 1 0 0 0 1-1V6a1 1 0 0 0-1-1H8L6.500 3H3a1 1 0 0 0-1 1z"/></symbol>
+  <symbol id="i-copy" viewBox="0 0 16 16"><path d="M6 5.500h7v8H6zM10 5.500v-3H3v8h3"/></symbol>
+  <symbol id="i-code" viewBox="0 0 16 16"><path d="M5 4.500 1.500 8 5 11.500M11 4.500 14.500 8 11 11.500M9 3 7 13"/></symbol>
+  <symbol id="i-term" viewBox="0 0 16 16"><path d="M2 3h12v10H2zM4.500 6l2 2-2 2M8.500 10h3"/></symbol>
+  <symbol id="i-lock" viewBox="0 0 16 16"><path d="M4 7.500h8V13H4zM5.500 7.500V5a2.500 2.500 0 0 1 5 0v2.500"/></symbol>
+</svg>
+
 <div class="panel">
   <header>
-    <div class="top">
-      <div class="big" id="recl">—</div>
-      <div class="sub">reclaimable</div>
-      <div class="grow"></div>
-      <button id="rescan" title="Rescan now">↻ Rescan</button>
+    <div class="summary">
+      <p id="summary">Reading the last scan</p>
+      <button class="icon" id="rescan" aria-label="Scan again"><svg><use href="#i-scan"/></svg></button>
+      <button class="icon" id="menu" title="Settings and more" aria-label="Settings and more"><svg><use href="#i-more"/></svg></button>
     </div>
-    <div class="sub" id="status">loading…</div>
-    <div class="disk"><div class="used" id="dUsed"></div><div class="recl" id="dRecl"></div></div>
-    <div class="legend"><span><i style="background:#4ade80"></i>used</span><span><i style="background:var(--accent)"></i>devblob can free</span><span id="free"></span></div>
+    <div class="disk" id="disk"><span></span><span></span></div>
   </header>
   <nav>
-    <button class="tab on" data-mode="top">Largest</button>
-    <button class="tab" data-mode="tree">Projects</button>
-    <button class="tab" data-mode="cats">Categories</button>
-    <input class="search" id="q" placeholder="Filter…" spellcheck="false">
+    <div role="tablist" aria-label="Views">
+      <button class="tab" role="tab" data-tab="caches" title="⌘1">Caches<span></span></button><button class="tab" role="tab" data-tab="projects" title="⌘2">Projects<span></span></button><button class="tab" role="tab" data-tab="git" title="⌘3">Git<span></span></button>
+    </div>
+    <label class="search"><svg><use href="#i-find"/></svg><input id="q" type="search" placeholder="Search" aria-label="Search" title="⌘F" spellcheck="false" autocomplete="off"></label>
   </nav>
-  <div class="chips" id="chips"></div>
-  <main id="list"></main>
-  <footer>
-    <span id="freed"></span>
-    <div class="grow"></div>
-    <button class="danger" id="delSel" disabled>Delete selected</button>
-    <button id="menu" title="Settings & more">⋯</button>
-  </footer>
-  <div class="toast" id="toast"></div>
+  <div class="tools" id="tools"></div>
+  <div class="head" id="head" role="row"></div>
+  <main id="list" role="grid" tabindex="0" aria-multiselectable="true"></main>
+  <footer id="foot"></footer>
+  <div class="toast" id="toast" role="status"></div>
 </div>
-<script>
-const TRASH = '<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5"><path d="M2.5 4h11M6 4V2.5h4V4M4 4l.7 9.5h6.6L12 4M6.8 6.5v5M9.2 6.5v5"/></svg>';
-let D = null, mode = 'top', cat = null, q = '', sel = new Set(), open = new Set(['__first']);
-const $ = id => document.getElementById(id);
-const send = m => window.ipc.postMessage(JSON.stringify(m));
-const esc = s => String(s).replace(/[&<>"]/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
-function human(b) { const u = ['B','KB','MB','GB','TB']; let i = 0; while (b >= 1000 && i < u.length - 1) { b /= 1000; i++; } return (i === 0 ? b : b >= 100 ? b.toFixed(0) : b.toFixed(1)) + ' ' + u[i]; }
 
-window.devblob = {
-  update(d) { D = d; render(); },
-  toast(msg) { const t = $('toast'); t.textContent = msg; t.classList.add('show'); clearTimeout(t._h); t._h = setTimeout(() => t.classList.remove('show'), 2200); },
+<script>
+const $ = id => document.getElementById(id);
+const send = (cmd, more) => window.ipc.postMessage(JSON.stringify({ cmd, ...more }));
+const esc = s => String(s ?? '').replace(/[&<>"]/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
+const icon = n => `<svg aria-hidden="true"><use href="#i-${n}"/></svg>`;
+const plural = (n, w) => `${n.toLocaleString('en')} ${w}${n === 1 ? '' : /(sh|ch)$/.test(w) ? 'es' : 's'}`;
+function human(b) {
+  const u = ['B', 'KB', 'MB', 'GB', 'TB']; let i = 0;
+  while (b >= 1000 && i < 4) { b /= 1000; i++; }
+  return (i && b < 100 ? b.toFixed(1) : b.toFixed(0)) + ' ' + u[i];
+}
+const sum = es => es.reduce((a, e) => a + e.size, 0);
+
+let D = null;                     // last payload
+let byId = new Map();             // cache id → entry
+let tab = 'caches', q = '', cat = '', gitShow = 'todo';
+const sort = { caches: ['size', -1], projects: ['size', -1], git: ['last', -1] };
+const sel = new Set();            // selected cache ids
+const open = new Set();           // expanded project keys and repository ids
+let rows = [];                    // what is on screen: {id, kind, ids?}
+let cur = -1, anchor = null;      // keyboard cursor, id of the row a shift range starts at
+let taken = [], back = false;      // the last delete, and whether an undo should select it again
+let undoEnds = 0, ticker = 0;
+
+const can = e => e.safety !== 'reportonly';
+const hit = s => !q || s.toLowerCase().includes(q);
+const found = e => (!cat || e.cat === cat) && hit(`${e.name} ${e.path} ${e.label} ${e.tool}`);
+
+const QUICK = {
+  safe: ['Safe', 'Everything its tool rebuilds by itself', e => e.safety === 'safe'],
+  old: ['Unused 30 days', 'Safe caches nothing has written to for 30 days', e => e.safety === 'safe' && e.used > 0 && e.used < Date.now() / 1000 - 30 * 86400],
+  big: ['Over 1 GB', 'Safe caches larger than 1 GB', e => e.safety === 'safe' && e.size >= 1e9],
+};
+const GIT = {
+  todo: ['To do', r => r.error || r.changed || r.unpushed || r.stashes],
+  changed: ['Uncommitted', r => r.changed],
+  unpushed: ['Unpushed', r => r.unpushed],
+  all: ['All', () => true],
+};
+const COLUMNS = {
+  caches: [['name', 'Name'], ['tool', 'Tool'], ['used', 'Last used'], ['size', 'Size', 1]],
+  projects: [['name', 'Project'], ['count', 'Caches'], ['size', 'Size', 1]],
+  git: [['name', 'Repository'], ['branch', 'Branch'], ['changed', 'Changes'], ['unpushed', 'Commits'], ['last', 'Last commit']],
 };
 
-function visible() {
-  return D.entries.filter(e => (!cat || e.cat === cat) && (!q || (e.name + ' ' + e.path + ' ' + e.label).toLowerCase().includes(q)));
+window.devblob = {
+  update(d) {
+    D = d;
+    byId = new Map(d.entries.map(e => [e.id, e]));
+    if (back && taken.some(id => byId.has(id))) { taken.forEach(id => sel.add(id)); back = false; }
+    for (const id of sel) if (!byId.has(id)) sel.delete(id);
+    undoEnds = d.pending ? Date.now() + d.pending.ms_left : 0;
+    render(true);
+  },
+  toast(msg) {
+    const t = $('toast');
+    t.textContent = msg; t.classList.add('show');
+    clearTimeout(t.timer); t.timer = setTimeout(() => t.classList.remove('show'), 3500);
+  },
+};
+
+function sorted(list, value) {
+  const [key, dir] = sort[tab];
+  return list.map(x => [value(x, key), x]).sort(([a], [b]) => (typeof a === 'string' ? a.localeCompare(b) : a - b) * dir).map(p => p[1]);
 }
 
-function row(e, max) {
-  const tag = e.safety === 'caution' ? '<span class="tag caution">caution</span>' : e.safety === 'reportonly' ? '<span class="tag reportonly">report-only</span>' : '';
-  const can = e.safety !== 'reportonly';
-  const meta = esc(e.path) + ' · ' + esc(e.label) + ' · used ' + esc(e.used_ago) + (e.hint && !can ? ' · ' + esc(e.hint) : '');
-  return `<div class="row" data-id="${e.id}" title="${esc(e.path)}${e.hint ? '\nnative: ' + esc(e.hint) : ''}">
-    <input type="checkbox" ${sel.has(e.id) ? 'checked' : ''} ${can ? '' : 'disabled'} data-sel="${e.id}">
-    <div class="emoji">${e.emoji}</div>
-    <div style="min-width:0" data-reveal="${e.id}"><div class="name">${esc(e.name)}${tag}</div><div class="meta">${meta}</div></div>
-    <div class="size">${esc(e.size_text)}</div>
-    ${can ? `<button class="trash" data-del="${e.id}" title="Delete ${esc(e.size_text)}">${TRASH}</button>` : '<span></span>'}
-    <div class="bar"><div style="width:${Math.max(1, e.size / max * 100).toFixed(1)}%"></div></div>
-  </div>`;
-}
+/* ---------- drawing ---------- */
 
-function render() {
+/** Draws everything. With `moving`, rows travel from where they were, so a delete, an undo or an expand shows what changed. */
+function render(moving) {
   if (!D) return;
-  $('recl').textContent = D.reclaimable_text;
-  $('status').innerHTML = (D.scanning ? '<span class="spin"></span>scanning… · ' : '') + `${D.entries.length} caches in ${D.project_count} projects · last scan ${esc(D.last_scan_ago)}` + (D.scan_secs ? ` (${D.scan_secs}s)` : '');
-  const used = D.disk_total ? 1 - D.disk_free / D.disk_total : 0, recl = D.disk_total ? Math.min(D.reclaimable / D.disk_total, used) : 0;
-  $('dUsed').style.width = ((used - recl) * 100).toFixed(2) + '%';
-  $('dUsed').className = 'used' + (used > .95 ? ' crit' : used > .85 ? ' hot' : '');
-  $('dRecl').style.width = (recl * 100).toFixed(2) + '%';
-  $('free').textContent = `${D.disk_free_text} free of ${D.disk_total_text}`;
-  $('freed').textContent = D.reclaimed_total ? `${D.reclaimed_total_text} freed so far` : `devblob ${D.version}`;
-  $('rescan').disabled = D.scanning;
+  const before = moving && places();
+  const keep = rows[cur]?.id;
+  drawHeader(); drawTools(); drawHead();
+  const html = !D.scanned && !D.entries.length && tab !== 'git'
+    ? empty('Scanning your disk', 'The first scan takes about a minute.')
+    : ({ caches: drawCaches, projects: drawProjects, git: drawGit })[tab]();
+  $('list').innerHTML = html;
+  if (before) travel(before);
+  cur = rows.findIndex(r => r.id === keep);
+  drawSelection(); drawCursor(false); drawFoot();
+}
 
-  $('chips').innerHTML = mode === 'cats' ? '' : ['<span class="chip ' + (cat ? '' : 'on') + '" data-cat="">All</span>']
-    .concat(D.categories.map(c => `<span class="chip ${cat === c.key ? 'on' : ''}" data-cat="${c.key}">${c.emoji} ${esc(c.label)} · ${esc(c.size_text)}</span>`)).join('');
+const EASE = 'cubic-bezier(.22, 1, .36, 1)';
+const still = matchMedia('(prefers-reduced-motion: reduce)');
 
-  const es = visible(), max = Math.max(1, ...es.map(e => e.size));
-  let h = '';
-  if (mode === 'top') {
-    h = es.slice(0, 200).map(e => row(e, max)).join('');
-  } else if (mode === 'tree') {
-    const ids = new Set(es.map(e => e.id));
-    const groups = D.projects.map(p => ({ ...p, items: p.entry_ids.filter(i => ids.has(i)).map(i => D.byId[i]) })).filter(g => g.items.length);
-    if (open.has('__first') && groups.length) { open.delete('__first'); open.add(groups[0].key); }
-    h = groups.map(g => {
-      const tot = g.items.reduce((a, e) => a + e.size, 0), gmax = Math.max(1, ...g.items.map(e => e.size));
-      const safe = g.items.filter(e => e.safety === 'safe');
-      return `<div class="group ${open.has(g.key) ? 'open' : ''}">
-        <div class="ghead" data-toggle="${esc(g.key)}"><span class="caret">▶</span>
-          <span class="gname">${esc(g.name)}<span class="gsub">${esc(g.path)}</span></span>
-          <span class="size" style="font-weight:700">${human(tot)}</span>
-          ${safe.length ? `<button class="danger" data-delall="${esc(safe.map(e => e.id).join(','))}" title="Delete every safe cache here">Clean ${human(safe.reduce((a, e) => a + e.size, 0))}</button>` : '<span></span>'}
-        </div>
-        <div class="gbody">${g.items.map(e => row(e, gmax)).join('')}</div></div>`;
-    }).join('');
-  } else {
-    const cmax = Math.max(1, ...D.categories.map(c => c.size));
-    h = '<div class="cats">' + D.categories.map(c => `<div class="cat" data-catgo="${c.key}">
-      <div class="cl">${c.emoji} ${esc(c.label)}</div><div class="cs">${esc(c.size_text)}</div><div class="cn">${c.count} cache${c.count === 1 ? "" : "s"}</div>
-      <div class="cb"><div style="width:${(c.size / cmax * 100).toFixed(1)}%"></div></div></div>`).join('') + '</div>';
+/** Where each row, open detail and heading of the list is right now. */
+function places() {
+  const at = new Map(); let id = '';
+  for (const el of $('list').children) {
+    if (el.dataset.i) id = rows[el.dataset.i]?.id;
+    const { top, bottom } = el.getBoundingClientRect();
+    at.set(el.dataset.i ? id : el.className === 'detail' ? 'detail ' + id : el.className, { el, top, bottom });
   }
-  $('list').innerHTML = h || `<div class="empty">${D.scanning ? 'Scanning your disk…' : 'Nothing here. 🎉'}</div>`;
-  updateSel();
+  return at;
 }
 
-function updateSel() {
-  for (const id of [...sel]) if (!D.byId[id]) sel.delete(id);
-  const tot = [...sel].reduce((a, i) => a + D.byId[i].size, 0);
-  const b = $('delSel');
-  b.disabled = !sel.size;
-  b.textContent = sel.size ? `Delete ${sel.size} · ${human(tot)}` : 'Delete selected';
+function travel(before) {
+  if (!before.size) return;
+  const view = $('list').getBoundingClientRect(), seen = p => p.bottom > view.top && p.top < view.bottom;
+  for (const [id, now] of places()) {
+    const was = before.get(id);
+    if (!seen(now) && !(was && seen(was))) continue;
+    if (was) {
+      const dy = was.top - now.top;
+      if (dy && !still.matches) now.el.animate([{ transform: `translateY(${dy}px)` }, { transform: 'none' }], { duration: 260, easing: EASE });
+    } else if (id.startsWith('detail ') && !still.matches) {
+      now.el.animate([{ clipPath: 'inset(0 0 100%)' }, { clipPath: 'inset(0)' }], { duration: 260, easing: EASE });
+    } else now.el.animate([{ opacity: 0 }, { opacity: 1 }], { duration: 160, delay: still.matches ? 0 : 60, fill: 'backwards' });
+  }
 }
 
-function del(ids) {
-  ids.forEach(id => { const r = document.querySelector(`.row[data-id="${id}"]`); if (r) r.classList.add('gone'); sel.delete(id); });
-  send({ cmd: 'delete', ids });
+function drawHeader() {
+  $('summary').innerHTML = `<b>${human(D.reclaimable)}</b> can be freed, ${human(D.disk_free)} of ${human(D.disk_total)} is free`;
+  const used = D.disk_total ? 1 - D.disk_free / D.disk_total : 0, mine = D.disk_total ? Math.min(used, D.reclaimable / D.disk_total) : 0;
+  const [a, b] = $('disk').children;
+  a.style.width = (used - mine) * 100 + '%'; b.style.width = mine * 100 + '%';
+  $('disk').className = 'disk' + (used > .9 ? ' low' : '');
+  const about = D.scanning ? 'Scanning' : `Scanned ${D.last_scan_ago}${D.freed_text ? `, ${D.freed_text} freed so far` : ''}. Scan again (⌘R)`;
+  $('rescan').title = about; $('rescan').setAttribute('aria-label', about);
+  $('rescan').disabled = D.scanning; $('rescan').classList.toggle('busy', D.scanning);
+  const n = { caches: D.entries.length, projects: D.projects.length, git: D.git ? D.git.repos.filter(GIT.todo[1]).length : '' };
+  document.querySelectorAll('.tab').forEach(t => {
+    t.setAttribute('aria-selected', t.dataset.tab === tab);
+    t.lastElementChild.textContent = n[t.dataset.tab] || '';
+  });
 }
+
+function drawTools() {
+  if (tab === 'git') {
+    const repos = D.git ? D.git.repos : [];
+    $('tools').innerHTML = Object.entries(GIT).map(([k, [label, f]]) =>
+      `<button class="pill" data-git="${k}" aria-pressed="${k === gitShow}">${label}<span>${repos.filter(f).length}</span></button>`).join('');
+    return;
+  }
+  if (cat && !D.categories.some(c => c.key === cat)) cat = '';
+  if (document.activeElement?.id === 'cat') return; // do not close an open list
+  $('tools').innerHTML = `<div class="pick"><select id="cat" aria-label="Tool"><option value="">All tools</option>${D.categories.map(c =>
+    `<option value="${c.key}" ${c.key === cat ? 'selected' : ''}>${esc(c.label)} (${human(c.size)})</option>`).join('')}</select>${icon('down')}</div>
+    <span class="say">Select</span>` + Object.entries(QUICK).map(([k, [label, tip]]) => `<button class="pill" data-quick="${k}" title="${tip}">${label}</button>`).join('');
+}
+
+function drawHead() {
+  const [key, dir] = sort[tab];
+  const cells = COLUMNS[tab].map(([k, label, num]) =>
+    `<div role="columnheader" class="${num ? 'num' : ''}" ${k === key ? `aria-sort="${dir > 0 ? 'ascending' : 'descending'}"` : ''}><button data-sort="${k}">${label}${k === key ? icon('down') : ''}</button></div>`);
+  const all = `<button class="box" id="all" title="Select all shown (⌘A)" aria-label="Select all shown">${icon('check').replace('<svg', '<svg class="yes"')}${icon('minus').replace('<svg', '<svg class="mix"')}</button>`;
+  $('head').className = 'head ' + ({ caches: 'cache', projects: 'group', git: 'git' })[tab];
+  $('head').innerHTML = (tab === 'git' ? '<span></span>' : tab === 'projects' ? all + '<span></span>' : all) + cells.join('');
+}
+
+const box = `<span class="box">${icon('check').replace('<svg', '<svg class="yes"')}${icon('minus').replace('<svg', '<svg class="mix"')}</span>`;
+const lock = `<span class="lock" role="img" aria-label="View only" title="View only: devblob does not delete it">${icon('lock')}</span>`;
+const act = (what, ic, label, cls = '') => `<button class="icon ${cls}" tabindex="-1" data-act="${what}" title="${label}" aria-label="${label}">${icon(ic)}</button>`;
+const empty = (title, text) => { rows = []; return `<div class="empty"><b>${title}</b>${text}</div>`; };
+
+function cacheRow(e, name, sub) {
+  rows.push({ id: e.id, kind: 'cache', ids: can(e) ? [e.id] : [] });
+  const tag = e.safety === 'caution' ? '<span class="tag" title="Works again after a long download or a manual step">slow to rebuild</span>' : '';
+  const native = e.scope === 'native';
+  const acts = (native ? '' : act('reveal', 'folder', 'Show in Finder')) +
+    (can(e) ? (native ? '' : act('copy', 'copy', 'Copy path')) + act('delete', 'trash', `Delete ${human(e.size)}`, 'del')
+      : e.hint ? act('hint', 'copy', 'Copy the command that cleans it') : act('copy', 'copy', 'Copy path'));
+  return `<div class="row cache ${sub ? 'sub' : ''}" role="row" data-i="${rows.length - 1}">
+    ${can(e) ? box : lock}
+    <div class="what" role="gridcell"><div class="n">${esc(name)}${tag}</div><div class="p" title="${esc(e.path)}">${esc(native ? e.hint : e.path)}</div></div>
+    <div class="cell" role="gridcell">${esc(e.tool)}</div><div class="cell" role="gridcell">${esc(e.used_ago)}</div>
+    <div class="num size" role="gridcell">${human(e.size)}</div><div class="acts">${acts}</div></div>`;
+}
+
+function drawCaches() {
+  const es = sorted(D.entries.filter(found), (e, k) => e[k]), view = es.filter(e => !can(e));
+  rows = [];
+  const list = part => part.map(e => cacheRow(e, e.name)).join('');
+  return list(es.filter(can)) + (view.length ? `<h2 class="sect">View only, ${human(sum(view))}. Clean these with their own tools.</h2>${list(view)}` : '') || (D.entries.length ? noMatch() : empty('No caches', 'Nothing here is worth deleting.'));
+}
+
+function drawProjects() {
+  rows = [];
+  const groups = D.projects.map(p => {
+    const all = p.ids.map(i => byId.get(i));
+    const es = hit(p.name + ' ' + p.path) ? all.filter(e => !cat || e.cat === cat) : all.filter(found);
+    return { ...p, es: [...es.filter(can), ...es.filter(e => !can(e))], size: sum(es), count: es.length };
+  }).filter(g => g.es.length);
+  return sorted(groups, (g, k) => g[k]).map(g => {
+    const ids = g.es.filter(can).map(e => e.id), isOpen = open.has(g.key);
+    rows.push({ id: g.key, kind: 'group', ids });
+    return `<div class="row group ${isOpen ? 'open' : ''}" role="row" aria-expanded="${isOpen}" data-i="${rows.length - 1}">
+      ${ids.length ? box : lock}
+      <button class="chev" tabindex="-1" data-act="toggle" aria-label="Show caches">${icon('right')}</button>
+      <div class="what" role="gridcell"><div class="n">${esc(g.name)}</div><div class="p">${esc(g.path)}</div></div>
+      <div class="cell" role="gridcell">${plural(g.count, 'cache')}</div><div class="num size" role="gridcell">${human(g.size)}</div></div>`
+      + (isOpen ? g.es.map(e => cacheRow(e, g.key === 'global' ? e.name : e.name.slice(g.name.length + 1), true)).join('') : '');
+  }).join('') || (D.entries.length ? noMatch() : empty('No caches', 'Nothing here is worth deleting.'));
+}
+
+function drawGit() {
+  if (!D.git) return empty('Git tracking is off', 'Set git = true in the config file to see uncommitted and unpushed work.');
+  if (!D.git.scanned) return empty('Reading your repositories', 'The first pass takes a moment.');
+  const repos = D.git.repos.filter(r => GIT[gitShow][1](r) && hit(`${r.name} ${r.path} ${r.branch}`));
+  rows = [];
+  return sorted(repos, (r, k) => r[k]).map(r => {
+    const isOpen = open.has(r.id);
+    rows.push({ id: r.id, kind: 'repo' });
+    const kind = r.kind === 'repo' ? '' : `<span class="tag kind">${r.kind}</span>`;
+    const commits = [r.unpushed ? `<span class="up" title="${plural(r.unpushed, 'commit')} only on this Mac">${r.unpushed} to push</span>` : '',
+      !r.unpushed && r.behind ? `<span title="Behind ${esc(r.upstream)}">${r.behind} behind</span>` : ''].join('');
+    return `<div class="row git ${isOpen ? 'open' : ''}" role="row" aria-expanded="${isOpen}" data-i="${rows.length - 1}">
+      <span class="chev">${icon('right')}</span>
+      <div class="what" role="gridcell"><div class="n">${esc(r.name)}${kind}</div><div class="p" title="${esc(r.path)}">${esc(r.path)}</div></div>
+      <div class="cell" role="gridcell" title="${esc(r.branch)}">${esc(r.branch)}</div>
+      <div class="cell" role="gridcell">${r.error ? '<span class="warn">unreadable</span>' : r.changed ? `<span class="warn">${plural(r.changed, 'file')}</span>` : 'clean'}</div>
+      <div class="cell" role="gridcell">${commits || (r.has_remote ? 'pushed' : 'no remote')}</div>
+      <div class="cell" role="gridcell">${esc(r.last_ago)}</div>
+      <div class="acts">${act('editor', 'code', 'Open in editor')}${act('terminal', 'term', 'Open in terminal')}${act('reveal', 'folder', 'Show in Finder')}${act('copy', 'copy', 'Copy path')}</div></div>`
+      + (isOpen ? repoDetail(r) : '');
+  }).join('') || (q ? noMatch() : gitShow === 'all' ? empty('No repositories', 'devblob found no git folders.') : empty('All done', 'Everything here is committed and pushed.'));
+}
+
+const STATE = { M: 'modified', A: 'added', D: 'deleted', R: 'renamed', C: 'copied', T: 'type', U: 'conflict', '?': 'new' };
+function repoDetail(r) {
+  const list = (title, items, total, line) => items.length ? `<section><h3>${title}</h3><ul>${items.map(line).join('')}</ul>${
+    total > items.length ? `<div class="more">and ${(total - items.length).toLocaleString('en')} more</div>` : ''}</section>` : '';
+  const counts = [[r.conflicts, 'in conflict'], [r.staged, 'staged'], [r.modified, 'modified'], [r.untracked, 'new']].filter(c => c[0]).map(c => c.join(' ')).join(', ');
+  const notes = [r.error && `git could not read this repository: ${r.error}`,
+    r.stashes && `${plural(r.stashes, 'stash')} saved here.`,
+    r.behind && `${plural(r.behind, 'commit')} behind ${r.upstream} as of the last fetch.`,
+    !r.has_remote && !r.error && 'No remote: these commits exist only on this Mac.'].filter(Boolean);
+  return `<div class="detail">${notes.length ? `<p>${notes.map(esc).join('<br>')}</p>` : ''}${
+    list(`Uncommitted: ${counts}`, r.files, r.changed, f => `<li><code>${STATE[f.code.trim()[0]] || esc(f.code)}</code><span>${esc(f.path)}</span></li>`)}${
+    list('Not pushed', r.commits, r.unpushed, c => `<li><code>${esc(c.hash)}</code><span>${esc(c.subject)}</span><time>${esc(c.ago)}</time></li>`)}${
+    !notes.length && !r.changed && !r.unpushed ? '<p>Nothing to commit or push.</p>' : ''}</div>`;
+}
+
+const noMatch = () => empty('No match', 'Try another search or filter.');
+
+function drawSelection() {
+  const mark = (el, ids) => {
+    const n = ids.filter(i => sel.has(i)).length, b = el.classList.contains('box') ? el : el.querySelector('.box');
+    b?.classList.toggle('on', n > 0 && n === ids.length); b?.classList.toggle('some', n > 0 && n < ids.length);
+    return n > 0 && n === ids.length;
+  };
+  $('list').querySelectorAll('.row').forEach(el => {
+    const r = rows[el.dataset.i];
+    if (r.ids) el.setAttribute('aria-selected', mark(el, r.ids));
+  });
+  if ($('all')) mark($('all'), shown());
+}
+
+function drawCursor(scroll = true) {
+  $('list').querySelector('.cur')?.classList.remove('cur');
+  const el = $('list').querySelector(`[data-i="${cur}"]`);
+  if (!el) return $('list').removeAttribute('aria-activedescendant');
+  el.id = 'cursor'; $('list').querySelectorAll('#cursor').forEach(x => x !== el && x.removeAttribute('id'));
+  el.classList.add('cur'); $('list').setAttribute('aria-activedescendant', 'cursor');
+  if (scroll) el.scrollIntoView({ block: 'nearest' });
+}
+
+function drawFoot() {
+  clearInterval(ticker);
+  const f = $('foot'), left = undoEnds - Date.now();
+  const es = tab === 'git' ? [] : [...sel].map(i => byId.get(i)), mode = left > 0 ? 'undo' : es.length ? 'pick' : '';
+  f.classList.toggle('shown', !!mode); f.inert = !mode;
+  if (!mode) { f.dataset.mode = ''; return; } // the old text slides out with the bar
+  const swap = f.dataset.mode && f.dataset.mode !== mode;
+  f.dataset.mode = mode;
+  const fade = () => [...f.children].forEach(c => c.className !== 'left' && c.animate([{ opacity: 0 }, { opacity: 1 }], { duration: 140 }));
+  if (left > 0) {
+    const say = () => `Deleting <b>${human(D.pending.size)}</b> (${plural(D.pending.count, 'cache')}) in ${Math.max(1, Math.ceil((undoEnds - Date.now()) / 1000))} s`;
+    f.innerHTML = `<i class="left"></i><p>${say()}</p><button class="btn main" data-foot="undo">Undo<kbd>⌘Z</kbd></button>`;
+    f.firstChild.animate([{ transform: `scaleX(${left / 5000})` }, { transform: 'scaleX(0)' }], { duration: left, fill: 'forwards' });
+    if (swap) fade();
+    ticker = setInterval(() => { if (Date.now() >= undoEnds) return drawFoot(); f.querySelector('p').innerHTML = say(); }, 250);
+    return;
+  }
+  const slow = es.filter(e => e.safety === 'caution').length;
+  f.innerHTML = `<p><b>${plural(es.length, 'cache')}</b> selected${slow ? `, <span class="warn">${slow} slow to rebuild</span>` : ''}</p>
+    <button class="btn" data-foot="clear">Clear</button><button class="btn del" data-foot="delete">Delete ${human(sum(es))}<kbd>⌫</kbd></button>`;
+  if (swap) fade();
+}
+
+/* ---------- doing ---------- */
+
+const shown = () => [...new Set(rows.flatMap(r => r.kind === 'group' || r.kind === 'cache' ? r.ids : []))];
+
+function toggle(ids, on = !ids.every(i => sel.has(i))) {
+  ids.forEach(i => on ? sel.add(i) : sel.delete(i));
+  drawSelection(); drawFoot();
+}
+
+const from = () => rows.findIndex(r => r.id === anchor);
+const between = (a, b) => rows.slice(Math.min(a, b), Math.max(a, b) + 1).flatMap(r => r.ids);
+
+/** Click or space on a row; with shift, everything from the last one to here. */
+function pick(i, range) {
+  const r = rows[i]; if (!r) return;
+  cur = i;
+  if (r.kind === 'repo') { expand(r.id); return; }
+  if (range && from() >= 0) toggle(between(from(), i), true);
+  else {
+    anchor = r.id;
+    if (r.ids.length) toggle(r.ids);
+    else { const e = byId.get(r.id); devblob.toast(e?.hint ? `devblob does not delete this. Use: ${e.hint}` : 'devblob does not delete this.'); }
+  }
+  drawCursor(false);
+}
+
+function expand(id) { open.has(id) ? open.delete(id) : open.add(id); render(true); }
+
+function remove(ids) {
+  if (!ids.length) return;
+  taken = ids; back = false;
+  cur = -1; // another press must not go on with the row under the cursor
+  send('delete', { ids }); // the answer drops them from the list and the selection
+}
+
+function act_(what, r) {
+  if (what === 'toggle') expand(r.id);
+  else if (what === 'delete') remove(r.ids);
+  else {
+    send(what, { id: r.id });
+    if (what === 'copy') devblob.toast('Path copied');
+    if (what === 'hint') devblob.toast(`Copied: ${byId.get(r.id).hint}`);
+  }
+}
+
+function show(t) {
+  const line = () => document.querySelector(`[data-tab=${tab}]`).getBoundingClientRect(), a = line();
+  tab = t; cur = -1; anchor = null; $('list').scrollTop = 0; render();
+  const b = line();
+  if (a.left !== b.left && !still.matches) document.querySelector(`[data-tab=${tab}]`).animate(
+    [{ transform: `translateX(${a.left - b.left}px) scaleX(${(a.width - 16) / (b.width - 16)})` }, { transform: 'none' }], { duration: 200, easing: EASE, pseudoElement: '::after' });
+}
+const undo = () => { if (undoEnds > Date.now()) { back = true; send('undo'); } };
 
 document.addEventListener('click', ev => {
-  const t = ev.target.closest('[data-del],[data-delall],[data-toggle],[data-cat],[data-catgo],[data-mode],[data-reveal]');
+  const t = ev.target.closest('[data-act],[data-tab],[data-quick],[data-git],[data-sort],[data-foot],#all,.row');
   if (!t) return;
-  if (t.dataset.del) { del([t.dataset.del]); }
-  else if (t.dataset.delall) { ev.stopPropagation(); del(t.dataset.delall.split(',')); }
-  else if (t.dataset.toggle !== undefined) { const k = t.dataset.toggle; open.has(k) ? open.delete(k) : open.add(k); t.parentElement.classList.toggle('open'); }
-  else if (t.dataset.cat !== undefined) { cat = t.dataset.cat || null; render(); }
-  else if (t.dataset.catgo) { cat = t.dataset.catgo; setMode('top'); }
-  else if (t.dataset.mode) { setMode(t.dataset.mode); }
-  else if (t.dataset.reveal && ev.detail === 2) { send({ cmd: 'reveal', id: t.dataset.reveal }); }
+  const d = t.dataset;
+  if (d.act) act_(d.act, rows[t.closest('.row').dataset.i]);
+  else if (d.tab) show(d.tab);
+  else if (d.git) { gitShow = d.git; render(); }
+  else if (d.quick) {
+    const ids = D.entries.filter(e => found(e) && QUICK[d.quick][2](e)).map(e => e.id);
+    sel.clear(); toggle(ids, true);
+    if (!ids.length) devblob.toast('Nothing matches');
+  } else if (d.sort) {
+    const s = sort[tab], text = ['name', 'tool', 'branch'].includes(d.sort);
+    sort[tab] = [d.sort, s[0] === d.sort ? -s[1] : text ? 1 : -1]; anchor = null; render();
+  } else if (d.foot === 'undo') undo();
+  else if (d.foot === 'clear') { sel.clear(); drawSelection(); drawFoot(); }
+  else if (d.foot === 'delete') remove([...sel]);
+  else if (t.id === 'all') toggle(shown());
+  else if (t.classList.contains('row')) { pick(+d.i, ev.shiftKey); $('list').focus({ preventScroll: true }); }
 });
-document.addEventListener('change', ev => {
-  const id = ev.target.dataset.sel; if (!id) return;
-  ev.target.checked ? sel.add(id) : sel.delete(id); updateSel();
+document.addEventListener('change', ev => { if (ev.target.id === 'cat') { cat = ev.target.value; ev.target.blur(); render(); } });
+$('q').addEventListener('input', ev => { q = ev.target.value.trim().toLowerCase(); cur = -1; anchor = null; render(); });
+$('rescan').onclick = () => send('rescan');
+$('menu').onclick = () => send('menu');
+
+document.addEventListener('keydown', ev => {
+  const typing = ev.target.id === 'q', k = ev.key;
+  const done = () => ev.preventDefault();
+  if (ev.metaKey) {
+    if (k === 'f') { done(); $('q').focus(); $('q').select(); }
+    else if (k === 'r') { done(); if (!D.scanning) send('rescan'); }
+    else if ('123'.includes(k)) { done(); show(['caches', 'projects', 'git'][k - 1]); }
+    else if (k === 'z' && !(typing && $('q').value)) { done(); undo(); }
+    else if (k === 'a' && !typing && tab !== 'git') { done(); toggle(shown(), true); }
+    return;
+  }
+  if (k === 'Escape') {
+    done();
+    if (typing && $('q').value) { $('q').value = q = ''; render(); }
+    else if (sel.size && tab !== 'git') { sel.clear(); drawSelection(); drawFoot(); }
+    else send('close');
+    return;
+  }
+  if (k === 'ArrowDown' || k === 'ArrowUp') {
+    if (ev.target.id === 'cat' || !rows.length) return;
+    done(); $('list').focus({ preventScroll: true });
+    const start = Math.max(0, cur);
+    cur = Math.max(0, Math.min(rows.length - 1, cur + (k === 'ArrowDown' ? 1 : -1)));
+    if (ev.shiftKey && tab !== 'git') { if (from() < 0) anchor = rows[start].id; toggle(between(from(), cur), true); }
+    else anchor = rows[cur].id;
+    drawCursor(); return;
+  }
+  const onList = ev.target === $('list'), r = rows[cur];
+  if ((k === 'Backspace' || k === 'Delete') && !typing && ev.target.id !== 'cat') {
+    done();
+    if (!ev.repeat && tab !== 'git') remove(sel.size ? [...sel] : onList && r?.ids || []);
+    return;
+  }
+  if (typing || !onList) return;
+  if (k === ' ') { done(); pick(cur, ev.shiftKey); }
+  else if (r && (k === 'ArrowRight' || k === 'ArrowLeft') && r.kind !== 'cache') { done(); if (open.has(r.id) !== (k === 'ArrowRight')) expand(r.id); }
+  else if (r && k === 'Enter') { done(); if (r.kind === 'group') expand(r.id); else if (r.kind === 'repo') send('editor', { id: r.id }); else if (byId.get(r.id).scope !== 'native') send('reveal', { id: r.id }); }
 });
-function setMode(m) { mode = m; document.querySelectorAll('.tab').forEach(b => b.classList.toggle('on', b.dataset.mode === m)); render(); }
-$('q').addEventListener('input', e => { q = e.target.value.toLowerCase(); render(); });
-$('rescan').onclick = () => send({ cmd: 'rescan' });
-$('delSel').onclick = () => del([...sel]);
-$('menu').onclick = () => send({ cmd: 'menu' });
-document.addEventListener('keydown', e => { if (e.key === 'Escape') send({ cmd: 'close' }); });
-send({ cmd: 'ready' });
+send('ready');
 </script>
 </body>
 </html>

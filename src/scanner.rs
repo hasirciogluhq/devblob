@@ -2,7 +2,7 @@
 
 use crate::config::Config;
 use crate::model::{Entry, Project, Scope, Snapshot, disk_info, home, now, path_id};
-use crate::rules::{Category, GlobalMode, RuleSet, Safety};
+use crate::rules::{Category, Meta, NativeRule, RuleSet, Safety};
 use parking_lot::Mutex;
 use rayon::prelude::*;
 use std::collections::{HashMap, HashSet};
@@ -71,8 +71,30 @@ pub struct Candidate {
 }
 
 impl Candidate {
+    fn global(m: &Meta, path: PathBuf) -> Self {
+        Candidate {
+            path,
+            rule: m.id,
+            label: m.label.to_string(),
+            category: m.category,
+            scope: Scope::Global,
+            safety: m.safety,
+            project: None,
+            hint: m.hint.map(str::to_string),
+            keep_root: true,
+        }
+    }
+
+    fn in_project(m: &Meta, path: PathBuf, project: Option<PathBuf>) -> Self {
+        Candidate { scope: Scope::Project, project, keep_root: false, ..Candidate::global(m, path) }
+    }
+
     pub fn measure(self, prev: Option<&Entry>) -> Entry {
         let s = dir_size(&self.path);
+        self.sized(s, prev)
+    }
+
+    fn sized(self, s: SizeInfo, prev: Option<&Entry>) -> Entry {
         let t = now();
         Entry {
             id: path_id(&self.path),
@@ -98,78 +120,74 @@ impl Candidate {
 pub fn global_candidates(rules: &RuleSet, cfg: &Config) -> Vec<Candidate> {
     let h = home();
     let mut out = Vec::new();
-    for g in &rules.globals {
-        for rel in g.paths {
-            let p = h.join(rel);
-            if !p.is_dir() {
-                continue;
+    for g in rules.globals() {
+        for (path, child) in g.locate(&h) {
+            let mut c = Candidate::global(&g.meta, path);
+            if let Some(name) = child {
+                c.label = format!("{} · {name}", g.meta.label);
+                c.keep_root = false;
             }
-            match g.mode {
-                GlobalMode::Whole => out.push(Candidate {
-                    path: p,
-                    rule: g.id,
-                    label: g.label.to_string(),
-                    category: g.category,
-                    scope: Scope::Global,
-                    safety: g.safety,
-                    project: None,
-                    hint: g.hint.map(str::to_string),
-                    keep_root: true,
-                }),
-                GlobalMode::EachChild(active) => {
-                    let mut keep: Vec<String> = active.map(|f| f(&h)).unwrap_or_default();
-                    let Ok(rd) = fs::read_dir(&p) else { continue };
-                    // Anything a symlink points at is in use (`stable-…` → `1.100.1-…`).
-                    if let Ok(rd2) = fs::read_dir(&p) {
-                        for e in rd2.flatten() {
-                            if let Ok(t) = fs::read_link(e.path())
-                                && let Some(n) = t.file_name()
-                            {
-                                keep.push(n.to_string_lossy().to_string());
-                            }
-                        }
-                    }
-                    for e in rd.flatten() {
-                        let name = e.file_name().to_string_lossy().to_string();
-                        if name.starts_with('.') || !e.file_type().map(|t| t.is_dir()).unwrap_or(false) {
-                            continue;
-                        }
-                        if keep.iter().any(|k| *k == name || name.starts_with(&format!("{k}-"))) {
-                            continue;
-                        }
-                        out.push(Candidate {
-                            path: e.path(),
-                            rule: g.id,
-                            label: format!("{} · {name}", g.label),
-                            category: g.category,
-                            scope: Scope::Global,
-                            safety: g.safety,
-                            project: None,
-                            hint: g.hint.map(str::to_string),
-                            keep_root: false,
-                        });
-                    }
-                }
-            }
+            out.push(c);
         }
     }
     for x in &cfg.extra {
         let p = crate::model::expand_tilde(&x.path);
         if p.is_dir() {
-            out.push(Candidate {
-                path: p.clone(),
-                rule: "custom",
-                label: x.label.clone().unwrap_or_else(|| crate::model::pretty_path(&p)),
-                category: Category::Other,
-                scope: Scope::Global,
-                safety: Safety::Safe,
-                project: None,
-                hint: None,
-                keep_root: true,
-            });
+            let label = x.label.clone().unwrap_or_else(|| crate::model::pretty_path(&p));
+            let custom = Meta { id: CUSTOM_RULE, label: "", category: Category::Other, safety: Safety::Safe, hint: None };
+            out.push(Candidate { label, ..Candidate::global(&custom, p) });
         }
     }
     out
+}
+
+/// Rule id of the caches the user added in the config.
+const CUSTOM_RULE: &str = "custom";
+
+/// What the tools themselves report (Docker images, build cache ...).
+fn native_entries(rules: &RuleSet, prev: &HashMap<&Path, &Entry>) -> Vec<Entry> {
+    NativeRule::measure_all(rules.natives())
+        .into_iter()
+        .map(|(r, bytes)| {
+            let path = PathBuf::from(format!("{}:{}", r.bin, r.meta.id));
+            let prev = prev.get(path.as_path()).copied();
+            let c = Candidate { scope: Scope::Native, ..Candidate::global(&r.meta, path) };
+            c.sized(SizeInfo { bytes, ..SizeInfo::default() }, prev)
+        })
+        .collect()
+}
+
+/// Places inside a root that are never walked: other file systems (disk images, network shares) and
+/// `~/OrbStack`, where OrbStack shows the live files of containers and volumes.
+fn off_limits(home: &Path) -> Vec<PathBuf> {
+    let mut v = mount_points();
+    v.push(home.join("OrbStack"));
+    v
+}
+
+#[cfg(target_os = "macos")]
+fn mount_points() -> Vec<PathBuf> {
+    use std::os::unix::ffi::OsStrExt;
+    let count = unsafe { libc::getfsstat(std::ptr::null_mut(), 0, libc::MNT_NOWAIT) }.max(0) as usize;
+    let mut buf: Vec<libc::statfs> = Vec::with_capacity(count + 8);
+    let bytes = (buf.capacity() * std::mem::size_of::<libc::statfs>()) as libc::c_int;
+    // SAFETY: the kernel fills at most `bytes` bytes and returns how many entries it wrote.
+    unsafe {
+        let n = libc::getfsstat(buf.as_mut_ptr(), bytes, libc::MNT_NOWAIT).max(0) as usize;
+        buf.set_len(n.min(buf.capacity()));
+    }
+    buf.iter()
+        .map(|s| {
+            // SAFETY: f_mntonname is a NUL-terminated string.
+            let name = unsafe { std::ffi::CStr::from_ptr(s.f_mntonname.as_ptr()) };
+            PathBuf::from(std::ffi::OsStr::from_bytes(name.to_bytes()))
+        })
+        .collect()
+}
+
+#[cfg(not(target_os = "macos"))]
+fn mount_points() -> Vec<PathBuf> {
+    vec![]
 }
 
 /// Bundle-like directories that are never worth walking into.
@@ -187,11 +205,50 @@ const SKIP_SUFFIXES: &[&str] = &[
     ".pvm",
 ];
 
-struct Walker<'a> {
-    rules: &'a RuleSet,
+/// Where devblob may look for project caches. The walk, the file watcher and the check right before a
+/// delete all ask here, so none of them can reach what another one avoids.
+pub struct Limits {
     home: PathBuf,
+    roots: Vec<PathBuf>,
     skip_paths: HashSet<PathBuf>,
     skip_names: HashSet<String>,
+}
+
+impl Limits {
+    pub fn new(rules: &RuleSet, cfg: &Config) -> Self {
+        let home = home();
+        let mut skip_paths: HashSet<PathBuf> = cfg.exclude_paths().into_iter().collect();
+        skip_paths.extend(rules.global_paths(&home));
+        skip_paths.extend(off_limits(&home));
+        Limits { home, roots: cfg.root_paths(), skip_paths, skip_names: cfg.exclude_names().into_iter().collect() }
+    }
+
+    fn blocks(&self, parent: &Path, name: &str) -> bool {
+        name == ".git"
+            // Hidden folders right under $HOME are tool homes (~/.cargo, ~/.npm ...); global rules cover them.
+            || parent == self.home && name.starts_with('.')
+            || self.skip_names.contains(name)
+            || SKIP_SUFFIXES.iter().any(|s| name.ends_with(s))
+            || self.skip_paths.contains(&parent.join(name))
+    }
+
+    /// Could a walk from one of the roots arrive at `p`?
+    pub fn allows(&self, p: &Path) -> bool {
+        self.roots.iter().any(|root| {
+            let Ok(below) = p.strip_prefix(root) else { return false };
+            let mut at = root.clone();
+            below.components().all(|c| {
+                let ok = !self.blocks(&at, &c.as_os_str().to_string_lossy());
+                at.push(c);
+                ok
+            })
+        })
+    }
+}
+
+struct Walker<'a> {
+    rules: &'a RuleSet,
+    limits: Limits,
     max_depth: usize,
     found: Mutex<Vec<Candidate>>,
     projects: Mutex<HashMap<PathBuf, bool>>,
@@ -214,19 +271,10 @@ impl Walker<'_> {
             && let Some(cr) = self.rules.match_content(&names)
         {
             let project = git_root.map(Path::to_path_buf).or_else(|| dir.parent().map(Path::to_path_buf));
-            self.found.lock().push(Candidate {
-                path: dir.to_path_buf(),
-                rule: cr.id,
-                label: cr.label.to_string(),
-                category: cr.category,
-                scope: Scope::Project,
-                safety: Safety::Safe,
-                project,
-                hint: None,
-                keep_root: false,
-            });
+            self.found.lock().push(Candidate::in_project(&cr.meta, dir.to_path_buf(), project));
             return;
         }
+        let dir_name = dir.file_name().unwrap_or_default().to_string_lossy();
 
         let is_git = names.contains(".git");
         if is_git {
@@ -235,35 +283,18 @@ impl Walker<'_> {
         let here_git = if is_git { Some(dir) } else { git_root };
 
         subdirs.par_iter().for_each(|name| {
-            if name == ".git" {
+            if self.limits.blocks(dir, name) {
                 return;
             }
             let child = dir.join(name);
-            if self.skip_names.contains(name) || self.skip_paths.contains(&child) || SKIP_SUFFIXES.iter().any(|s| name.ends_with(s)) {
-                return;
-            }
-            // Hidden folders right under $HOME are tool homes (~/.cargo, ~/.npm ...); global rules cover them.
-            if dir == self.home && name.starts_with('.') {
-                return;
-            }
-            if let Some(rule) = self.rules.match_project(name, &names) {
+            if let Some(rule) = self.rules.match_project(name, &dir_name, &names) {
                 // A directory named `build` that is itself a repository is not a cache.
                 if !child.join(".git").exists() {
                     let project = here_git.map(Path::to_path_buf).unwrap_or_else(|| dir.to_path_buf());
                     if here_git.is_none() {
                         self.projects.lock().entry(project.clone()).or_insert(false);
                     }
-                    self.found.lock().push(Candidate {
-                        path: child,
-                        rule: rule.id,
-                        label: rule.label.to_string(),
-                        category: rule.category,
-                        scope: Scope::Project,
-                        safety: rule.safety,
-                        project: Some(project),
-                        hint: rule.hint.map(str::to_string),
-                        keep_root: false,
-                    });
+                    self.found.lock().push(Candidate::in_project(&rule.meta, child, Some(project)));
                     return;
                 }
             }
@@ -281,20 +312,14 @@ pub struct Discovery {
 
 /// Walk the configured roots and collect every cache directory, plus the projects they belong to.
 pub fn discover(rules: &RuleSet, cfg: &Config) -> Discovery {
-    let h = home();
-    let mut skip_paths: HashSet<PathBuf> = cfg.exclude_paths().into_iter().collect();
-    skip_paths.extend(rules.global_paths(&h));
     let w = Walker {
         rules,
-        home: h,
-        skip_paths,
-        skip_names: cfg.exclude_names().into_iter().collect(),
+        limits: Limits::new(rules, cfg),
         max_depth: cfg.max_depth,
         found: Mutex::new(Vec::new()),
         projects: Mutex::new(HashMap::new()),
     };
-    let roots = cfg.root_paths();
-    roots.par_iter().for_each(|r| {
+    w.limits.roots.par_iter().for_each(|r| {
         if r.is_dir() {
             w.walk(r, 0, None);
         }
@@ -308,42 +333,24 @@ pub fn discover(rules: &RuleSet, cfg: &Config) -> Discovery {
 }
 
 /// Is `dir` a cache directory on its own? Used by the file watcher for new directories.
-pub fn probe(rules: &RuleSet, dir: &Path) -> Option<Candidate> {
+pub fn probe(rules: &RuleSet, limits: &Limits, dir: &Path) -> Option<Candidate> {
     let name = dir.file_name()?.to_string_lossy().to_string();
     let parent = dir.parent()?;
-    if !dir.is_dir() || dir.join(".git").exists() {
+    if !dir.is_dir() || dir.join(".git").exists() || !limits.allows(dir) {
         return None;
     }
     let git_root = parent.ancestors().find(|a| a.join(".git").exists()).map(Path::to_path_buf);
     if rules.is_candidate_name(&name) {
         let siblings: HashSet<String> = fs::read_dir(parent).ok()?.flatten().map(|e| e.file_name().to_string_lossy().to_string()).collect();
-        if let Some(rule) = rules.match_project(&name, &siblings) {
-            return Some(Candidate {
-                path: dir.to_path_buf(),
-                rule: rule.id,
-                label: rule.label.to_string(),
-                category: rule.category,
-                scope: Scope::Project,
-                safety: rule.safety,
-                project: Some(git_root.unwrap_or_else(|| parent.to_path_buf())),
-                hint: rule.hint.map(str::to_string),
-                keep_root: false,
-            });
+        let parent_name = parent.file_name().unwrap_or_default().to_string_lossy();
+        if let Some(rule) = rules.match_project(&name, &parent_name, &siblings) {
+            let project = git_root.unwrap_or_else(|| parent.to_path_buf());
+            return Some(Candidate::in_project(&rule.meta, dir.to_path_buf(), Some(project)));
         }
     }
     let children: HashSet<String> = fs::read_dir(dir).ok()?.flatten().map(|e| e.file_name().to_string_lossy().to_string()).collect();
     let cr = rules.match_content(&children)?;
-    Some(Candidate {
-        path: dir.to_path_buf(),
-        rule: cr.id,
-        label: cr.label.to_string(),
-        category: cr.category,
-        scope: Scope::Project,
-        safety: Safety::Safe,
-        project: Some(git_root.unwrap_or_else(|| parent.to_path_buf())),
-        hint: None,
-        keep_root: false,
-    })
+    Some(Candidate::in_project(&cr.meta, dir.to_path_buf(), Some(git_root.unwrap_or_else(|| parent.to_path_buf()))))
 }
 
 /// Re-check that a path still is what it was recorded as, right before deleting it.
@@ -351,12 +358,16 @@ pub fn still_matches(rules: &RuleSet, e: &Entry) -> bool {
     if !e.path.is_dir() || e.path.join(".git").exists() {
         return false;
     }
-    if e.scope == Scope::Global {
-        return true; // fixed, known locations
-    }
-    match probe(rules, &e.path) {
-        Some(c) => c.rule == e.rule || rules.project(&e.rule).is_some() || rules.content(&e.rule).is_some(),
-        None => false,
+    match e.scope {
+        // The state file may come from an older version whose rules were wider, and a toolchain that
+        // was idle at scan time may be the active one now: ask today's rules.
+        Scope::Global if e.rule == CUSTOM_RULE => Config::load().extra.iter().any(|x| crate::model::expand_tilde(&x.path) == e.path),
+        Scope::Global => rules
+            .globals()
+            .filter(|g| g.meta.id == e.rule && g.meta.safety != Safety::ReportOnly)
+            .any(|g| g.locate(&home()).iter().any(|(p, _)| *p == e.path)),
+        Scope::Project => probe(rules, &Limits::new(rules, &Config::load()), &e.path).is_some_and(|c| c.safety != Safety::ReportOnly),
+        Scope::Native => false,
     }
 }
 
@@ -365,15 +376,18 @@ pub fn full_scan(rules: &RuleSet, cfg: &Config, prev: &Snapshot) -> Snapshot {
     let started = Instant::now();
     let d = discover(rules, cfg);
     let prev_by_path: HashMap<&Path, &Entry> = prev.entries.iter().map(|e| (e.path.as_path(), e)).collect();
-    let mut entries: Vec<Entry> = d
-        .candidates
-        .into_par_iter()
-        .map(|c| {
-            let p = prev_by_path.get(c.path.as_path()).copied();
-            c.measure(p)
-        })
-        .filter(|e| e.size >= cfg.min_size)
-        .collect();
+    let (mut entries, native): (Vec<Entry>, Vec<Entry>) = rayon::join(
+        || {
+            let measured = d.candidates.into_par_iter().map(|c| {
+                let p = prev_by_path.get(c.path.as_path()).copied();
+                c.measure(p)
+            });
+            measured.collect()
+        },
+        || native_entries(rules, &prev_by_path),
+    );
+    entries.extend(native);
+    entries.retain(|e| e.size >= cfg.min_size);
     entries.sort_by(|a, b| b.size.cmp(&a.size));
 
     let t = now();
@@ -445,6 +459,25 @@ mod tests {
         assert_eq!(t.project.as_deref(), Some(rs.as_path()));
         assert!(dir_size(&rs.join("target")).bytes >= 50_000);
         fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn the_watcher_cannot_go_where_the_walk_does_not() {
+        let h = home();
+        let roots = vec![h.display().to_string()];
+        let cfg = Config { roots, exclude: vec!["~/work/secret".into(), "vendor".into()], ..Config::default() };
+        let l = Limits::new(&RuleSet::new(), &cfg);
+        assert!(l.allows(&h.join("work/app/node_modules")));
+        for p in [
+            ".vscode/extensions/x/node_modules",
+            "work/secret/app/target",
+            "work/app/vendor/x/node_modules",
+            "OrbStack/docker/volumes/v/node_modules",
+            "work/My.app/node_modules",
+        ] {
+            assert!(!l.allows(&h.join(p)), "{p}");
+        }
+        assert!(!l.allows(Path::new("/opt/x/target")));
     }
 
     trait TapMkdir {

@@ -2,6 +2,7 @@
 
 use crate::clean::CleanResult;
 use crate::config::socket_path;
+use crate::git::GitSnapshot;
 use crate::model::Snapshot;
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
@@ -14,8 +15,16 @@ use std::time::Duration;
 pub enum Request {
     Ping,
     Snapshot,
-    Rescan { wait: bool },
-    Clean { ids: Vec<String> },
+    Rescan {
+        wait: bool,
+    },
+    Clean {
+        ids: Vec<String>,
+    },
+    /// Repository states; `fresh` asks git about all of them again first.
+    Git {
+        fresh: bool,
+    },
     Quit,
 }
 
@@ -32,6 +41,8 @@ pub struct Response {
     pub snapshot: Option<Snapshot>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub cleaned: Option<Vec<CleanResult>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub git: Option<GitSnapshot>,
 }
 
 impl Response {

@@ -3,6 +3,11 @@
 
 mod dock;
 mod icons;
+mod open;
+mod payload;
+mod undo;
+
+pub use payload::report_html;
 
 use crate::config::{Config, config_path};
 use crate::daemon::{Engine, log};
@@ -12,8 +17,8 @@ use crate::store::display_name;
 use crate::{ipc, service};
 use anyhow::Result;
 use parking_lot::Mutex;
-use serde_json::json;
-use std::collections::HashMap;
+use payload::{DASHBOARD, Pending, payload};
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tao::dpi::{LogicalSize, PhysicalPosition};
@@ -23,11 +28,11 @@ use tao::platform::macos::{ActivationPolicy, EventLoopExtMacOS, EventLoopWindowT
 use tao::window::{Window, WindowBuilder};
 use tray_icon::menu::{CheckMenuItem, IsMenuItem, Menu, MenuEvent, MenuItem, PredefinedMenuItem, Submenu};
 use tray_icon::{Icon, MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIconEvent};
+use undo::UndoQueue;
 use wry::{WebView, WebViewBuilder};
 
-const POPOVER_HTML: &str = include_str!("popover.html");
-const POP_W: f64 = 452.0;
-const POP_H: f64 = 640.0;
+const POP_W: f64 = 660.0;
+const POP_H: f64 = 700.0;
 
 #[derive(Debug)]
 enum UserEvent {
@@ -35,7 +40,8 @@ enum UserEvent {
     Tray(TrayIconEvent),
     Menu(MenuEvent),
     Ipc(String),
-    Toast(String),
+    /// A delete finished: the entries it covered and what to tell the user.
+    Deleted(Vec<String>, String),
 }
 
 struct App {
@@ -52,6 +58,7 @@ struct App {
     last_tray_rect: Option<tray_icon::Rect>,
     hidden_at: Instant,
     shown_at: Instant,
+    undo: UndoQueue,
 }
 
 fn notify(title: &str, body: &str) {
@@ -81,11 +88,13 @@ fn entry_submenu(e: &Entry, name: &str) -> Submenu {
         if e.safety != Safety::ReportOnly {
             v.push(Box::new(item(format!("del:{}", e.id), format!("Delete  ({})", human(e.size)), true)));
         }
-        v.push(Box::new(item(format!("reveal:{}", e.id), "Reveal in Finder", true)));
-        v.push(Box::new(item(format!("copy:{}", e.id), "Copy Path", true)));
-        v.push(Box::new(PredefinedMenuItem::separator()));
-        v.push(Box::new(label(pretty_path(&e.path))));
-        v.push(Box::new(label(format!("{} · {} files · used {}", e.label, e.files, ago(e.newest)))));
+        if e.scope != Scope::Native {
+            v.push(Box::new(item(format!("reveal:{}", e.id), "Reveal in Finder", true)));
+            v.push(Box::new(item(format!("copy:{}", e.id), "Copy Path", true)));
+            v.push(Box::new(PredefinedMenuItem::separator()));
+            v.push(Box::new(label(pretty_path(&e.path))));
+            v.push(Box::new(label(format!("{} · {} files · used {}", e.label, e.files, ago(e.newest)))));
+        }
         if e.safety == Safety::Caution {
             v.push(Box::new(label("⚠︎ costly to rebuild (toolchain, venv, repo …)")));
         }
@@ -100,8 +109,12 @@ fn entry_submenu(e: &Entry, name: &str) -> Submenu {
     sm
 }
 
-fn build_menu(s: &Snapshot, cfg: &Config) -> Menu {
+fn build_menu(s: &Snapshot, cfg: &Config, pending: Option<Pending>) -> Menu {
     let m = Menu::new();
+    if let Some(p) = pending {
+        let _ = m.append(&item("undo", format!("Undo Delete ({})", human(p.size)), true));
+        let _ = m.append(&PredefinedMenuItem::separator());
+    }
     let used = s.disk.total.saturating_sub(s.disk.free);
     let _ = m.append(&label(format!("devblob — {} reclaimable", human(s.reclaimable()))));
     let _ = m.append(&label(format!(
@@ -156,8 +169,7 @@ fn build_menu(s: &Snapshot, cfg: &Config) -> Menu {
         let es: Vec<&Entry> = s.sorted().into_iter().filter(|e| e.category == c).collect();
         let safe: u64 = es.iter().filter(|e| e.safety == Safety::Safe).map(|e| e.size).sum();
         if safe > 0 {
-            let key = serde_json::to_value(c).ok().and_then(|v| v.as_str().map(str::to_string)).unwrap_or_default();
-            let _ = sm.append(&item(format!("delcat:{key}"), format!("Clean all safe {} caches ({})", c.label(), human(safe)), true));
+            let _ = sm.append(&item(format!("delcat:{}", c.key()), format!("Clean all safe {} caches ({})", c.label(), human(safe)), true));
             let _ = sm.append(&PredefinedMenuItem::separator());
         }
         for e in es.into_iter().take(30) {
@@ -187,52 +199,34 @@ fn build_menu(s: &Snapshot, cfg: &Config) -> Menu {
     m
 }
 
-fn payload(s: &Snapshot) -> serde_json::Value {
-    let entries: Vec<_> = s
-        .sorted()
-        .into_iter()
-        .map(|e| {
-            json!({
-                "id": e.id, "name": display_name(e), "path": pretty_path(&e.path), "label": e.label,
-                "cat": e.category, "emoji": e.category.emoji(), "size": e.size, "size_text": human(e.size),
-                "safety": e.safety, "used_ago": ago(e.newest), "hint": e.hint, "files": e.files,
-            })
-        })
-        .collect();
-    let by_id: HashMap<&str, &serde_json::Value> = entries.iter().map(|v| (v["id"].as_str().unwrap_or(""), v)).collect();
-    let mut cats: Vec<_> = s.by_category().into_iter().collect();
-    cats.sort_by(|a, b| b.1.0.cmp(&a.1.0));
-    let projects: Vec<_> = s
-        .by_project()
-        .into_iter()
-        .map(|(p, size, es)| {
-            json!({
-                "key": p.as_ref().map(|x| path_id(x)).unwrap_or_else(|| "global".into()),
-                "name": p.as_ref().and_then(|x| x.file_name()).map(|n| n.to_string_lossy().to_string()).unwrap_or_else(|| "Global caches".into()),
-                "path": p.as_ref().map(|x| pretty_path(x)).unwrap_or_else(|| "~/.cargo, ~/Library/Caches, …".into()),
-                "size": size, "entry_ids": es.iter().map(|e| e.id.clone()).collect::<Vec<_>>(),
-            })
-        })
-        .collect();
-    json!({
-        "version": env!("CARGO_PKG_VERSION"),
-        "reclaimable": s.reclaimable(), "reclaimable_text": human(s.reclaimable()),
-        "disk_total": s.disk.total, "disk_free": s.disk.free,
-        "disk_total_text": human(s.disk.total), "disk_free_text": human(s.disk.free),
-        "scanning": s.scanning, "last_scan_ago": ago(s.last_full_scan),
-        "scan_secs": format!("{:.1}", s.scan_duration_ms as f64 / 1000.0),
-        "reclaimed_total": s.reclaimed_total, "reclaimed_total_text": human(s.reclaimed_total),
-        "project_count": s.entries.iter().filter_map(|e| e.project.as_ref()).collect::<std::collections::HashSet<_>>().len(),
-        "entries": entries,
-        "byId": by_id,
-        "categories": cats.into_iter().map(|(c, (size, n))| json!({"key": c, "label": c.label(), "emoji": c.emoji(), "size": size, "size_text": human(size), "count": n})).collect::<Vec<_>>(),
-        "projects": projects,
-    })
-}
-
 impl App {
+    /// The state as the UI shows it: without what is being deleted.
     fn snapshot(&self) -> Snapshot {
-        self.engine.snapshot()
+        let mut s = self.engine.snapshot();
+        s.entries.retain(|e| !self.undo.hides(&e.id));
+        s
+    }
+
+    fn pending(&self) -> Option<Pending> {
+        let left = self.undo.deadline()?.saturating_duration_since(Instant::now());
+        let s = self.engine.snap.read();
+        let sizes: Vec<u64> = self.undo.waiting().iter().filter_map(|id| s.find(id)).map(|e| e.size).collect();
+        Some(Pending { count: sizes.len(), size: sizes.iter().sum(), ms_left: left.as_millis() as u64 })
+    }
+
+    /// A cache or a repository, by the id the dashboard knows it by.
+    fn path_of(&self, id: &str) -> Option<PathBuf> {
+        if let Some(e) = self.engine.snap.read().find(id) {
+            return (e.scope != Scope::Native).then(|| e.path.clone());
+        }
+        self.engine.git.read().repos.iter().map(|r| &r.path).find(|p| path_id(p) == id).cloned()
+    }
+
+    /// Show a change made here (not by the engine) everywhere at once.
+    fn redraw(&mut self) {
+        self.last_menu = Instant::now() - Duration::from_secs(5);
+        self.refresh_tray(true);
+        self.push_web();
     }
 
     fn title_text(&self, s: &Snapshot) -> Option<String> {
@@ -258,7 +252,7 @@ impl App {
         let _ = tray.set_tooltip(Some(format!("devblob — {} reclaimable, {} free", human(s.reclaimable()), human(s.disk.free))));
         if rebuild_menu {
             if self.last_menu.elapsed() > Duration::from_millis(1500) {
-                tray.set_menu(Some(Box::new(build_menu(&s, &self.engine.cfg.read()))));
+                tray.set_menu(Some(Box::new(build_menu(&s, &self.engine.cfg.read(), self.pending()))));
                 self.last_menu = Instant::now();
                 self.menu_dirty = false;
             } else {
@@ -292,7 +286,12 @@ impl App {
         if let (Some(w), true) = (&self.webview, self.web_ready) {
             let visible = self.window.as_ref().is_some_and(|w| w.is_visible());
             if visible {
-                let _ = w.evaluate_script(&format!("window.devblob.update({})", payload(&self.snapshot())));
+                // `git` is locked last: the engine must never wait for one of these while holding the other.
+                let (snap, pending, on) = (self.snapshot(), self.pending(), self.engine.cfg.read().git);
+                let git = on.then(|| self.engine.git.read());
+                let data = payload(&snap, git.as_deref(), pending);
+                drop(git);
+                let _ = w.evaluate_script(&format!("window.devblob.update({data})"));
             }
         }
     }
@@ -331,11 +330,12 @@ impl App {
         self.push_web();
     }
 
-    fn delete(&mut self, ids: Vec<String>) {
+    fn delete(&mut self, mut ids: Vec<String>) {
+        let s = self.snapshot();
+        ids.retain(|i| s.find(i).is_some());
         if ids.is_empty() {
             return;
         }
-        let s = self.snapshot();
         let es: Vec<&Entry> = ids.iter().filter_map(|i| s.find(i)).collect();
         let total: u64 = es.iter().map(|e| e.size).sum();
         if self.engine.cfg.read().confirm_delete {
@@ -344,10 +344,17 @@ impl App {
                 &format!("Delete {what}?"),
                 &format!("{} will be freed. Caches are rebuilt by their tools when needed.", human(total)),
             ) {
-                self.push_web();
                 return;
             }
         }
+        self.undo.queue(ids, Instant::now());
+        self.redraw();
+    }
+
+    /// Delete what nobody took back in time.
+    fn delete_due(&mut self) {
+        let Some(ids) = self.undo.take_due(Instant::now()) else { return };
+        self.redraw();
         let engine = self.engine.clone();
         let proxy = self.proxy.clone();
         std::thread::spawn(move || {
@@ -359,8 +366,7 @@ impl App {
             } else {
                 format!("Freed {} · {} failed: {}", human(freed), failed.len(), failed[0])
             };
-            notify("devblob", &msg);
-            let _ = proxy.send_event(UserEvent::Toast(msg));
+            let _ = proxy.send_event(UserEvent::Deleted(ids, msg));
         });
     }
 
@@ -375,7 +381,7 @@ impl App {
                     .iter()
                     .filter(|e| e.safety == Safety::Safe)
                     .filter(|e| match (arg, &e.project, e.scope) {
-                        ("global", _, Scope::Global) => true,
+                        ("global", _, Scope::Global | Scope::Native) => true,
                         (k, Some(p), Scope::Project) => path_id(p) == k,
                         _ => false,
                     })
@@ -392,20 +398,11 @@ impl App {
                     .collect();
                 self.delete(ids);
             }
-            "reveal" => {
-                if let Some(e) = s.find(arg) {
-                    let _ = std::process::Command::new("open").arg("-R").arg(&e.path).spawn();
-                }
+            "undo" => {
+                self.undo.undo();
+                self.redraw();
             }
-            "copy" => {
-                if let Some(e) = s.find(arg) {
-                    use std::io::Write;
-                    if let Ok(mut c) = std::process::Command::new("pbcopy").stdin(std::process::Stdio::piped()).spawn() {
-                        let _ = c.stdin.take().map(|mut i| i.write_all(e.path.display().to_string().as_bytes()));
-                        let _ = c.wait();
-                    }
-                }
-            }
+            "reveal" | "copy" => self.hand_over(cmd, arg),
             "gui" => self.toggle_popover(None),
             "rescan" => self.engine.request_rescan(),
             "dock" => {
@@ -441,12 +438,30 @@ impl App {
                 if !config_path().exists() {
                     let _ = self.engine.cfg.read().save();
                 }
-                let _ = std::process::Command::new("open").arg("-t").arg(config_path()).spawn();
+                open::text_file(&config_path());
             }
             "quit" => {
                 let _ = std::fs::remove_file(crate::config::socket_path());
                 *cf = ControlFlow::Exit;
             }
+            _ => {}
+        }
+    }
+
+    /// Pass a cache or repository on to Finder, the clipboard, the editor or the terminal.
+    fn hand_over(&self, to: &str, id: &str) {
+        if to == "hint" {
+            if let Some(h) = self.engine.snap.read().find(id).and_then(|e| e.hint.as_deref()) {
+                open::copy(h);
+            }
+            return;
+        }
+        let Some(path) = self.path_of(id) else { return };
+        match to {
+            "reveal" => open::reveal(&path),
+            "copy" => open::copy(&path.display().to_string()),
+            "editor" => open::editor(&self.engine.cfg.read().editor, &path),
+            "terminal" => open::terminal(&path),
             _ => {}
         }
     }
@@ -463,11 +478,11 @@ impl App {
                     v["ids"].as_array().map(|a| a.iter().filter_map(|x| x.as_str().map(str::to_string)).collect()).unwrap_or_default();
                 self.delete(ids);
             }
-            "reveal" => {
-                if let Some(e) = self.snapshot().find(v["id"].as_str().unwrap_or("")) {
-                    let _ = std::process::Command::new("open").arg("-R").arg(&e.path).spawn();
-                }
+            "undo" => {
+                self.undo.undo();
+                self.redraw();
             }
+            cmd @ ("reveal" | "copy" | "hint" | "editor" | "terminal") => self.hand_over(cmd, v["id"].as_str().unwrap_or("")),
             "rescan" => self.engine.request_rescan(),
             "close" => {
                 if let Some(w) = &self.window {
@@ -497,15 +512,6 @@ pub fn app_icon_png() -> Vec<u8> {
         scanning: false,
         phase: 0.0,
     })
-}
-
-/// The dashboard as a standalone HTML file with the data baked in (`devblob report --html`).
-pub fn report_html(s: &Snapshot) -> String {
-    let boot = format!(
-        "<script>window.ipc={{postMessage(m){{const c=JSON.parse(m);if(c.cmd==='ready')window.devblob.update({});else if(c.cmd==='delete')window.devblob.toast('Run: devblob clean '+c.ids.join(' '));}}}};</script>",
-        payload(s)
-    );
-    POPOVER_HTML.replacen("<script>", &format!("{boot}<script>"), 1)
 }
 
 pub fn run() -> Result<()> {
@@ -548,7 +554,7 @@ pub fn run() -> Result<()> {
         .build(&event_loop)?;
     let ipc_proxy = proxy.clone();
     let webview = WebViewBuilder::new()
-        .with_html(POPOVER_HTML)
+        .with_html(DASHBOARD)
         .with_transparent(true)
         .with_devtools(cfg!(debug_assertions))
         .with_ipc_handler(move |req| {
@@ -570,6 +576,7 @@ pub fn run() -> Result<()> {
         last_tray_rect: None,
         hidden_at: Instant::now() - Duration::from_secs(10),
         shown_at: Instant::now() - Duration::from_secs(10),
+        undo: UndoQueue::default(),
     };
 
     log(format!("devblob {} started (menu bar)", env!("CARGO_PKG_VERSION")));
@@ -578,7 +585,7 @@ pub fn run() -> Result<()> {
         *cf = if scanning || app.menu_dirty {
             ControlFlow::WaitUntil(Instant::now() + Duration::from_millis(160))
         } else {
-            ControlFlow::Wait
+            app.undo.deadline().map_or(ControlFlow::Wait, ControlFlow::WaitUntil)
         };
 
         match event {
@@ -588,7 +595,7 @@ pub fn run() -> Result<()> {
                 let tray = TrayIconBuilder::new()
                     .with_id("devblob")
                     .with_icon_templated(Icon::from_rgba(rgba, w, h).expect("icon"))
-                    .with_menu(Box::new(build_menu(&s, &app.engine.cfg.read())))
+                    .with_menu(Box::new(build_menu(&s, &app.engine.cfg.read(), None)))
                     .with_menu_on_left_click(false)
                     .with_title(app.title_text(&s).unwrap_or_default())
                     .with_tooltip("devblob")
@@ -643,11 +650,15 @@ pub fn run() -> Result<()> {
                 app.on_menu(&id, target, cf);
             }
             Event::UserEvent(UserEvent::Ipc(m)) => app.on_ipc(&m),
-            Event::UserEvent(UserEvent::Toast(m)) => {
-                if let Some(w) = &app.webview {
-                    let _ = w.evaluate_script(&format!("window.devblob.toast({})", serde_json::to_string(&m).unwrap_or_default()));
+            Event::UserEvent(UserEvent::Deleted(ids, msg)) => {
+                app.undo.finished(&ids);
+                match (&app.webview, &app.window) {
+                    (Some(w), Some(win)) if win.is_visible() => {
+                        let _ = w.evaluate_script(&format!("window.devblob.toast({})", serde_json::json!(msg)));
+                    }
+                    _ => notify("devblob", &msg),
                 }
-                app.push_web();
+                app.redraw();
             }
             Event::WindowEvent { event: WindowEvent::Focused(false), .. } => {
                 // Activation races can blur the window right after it opens; ignore that.
@@ -664,6 +675,8 @@ pub fn run() -> Result<()> {
                     w.set_visible(false);
                 }
             }
+            // Only once every queued event is handled: an Undo clicked in time must win.
+            Event::MainEventsCleared => app.delete_due(),
             Event::Reopen { .. } => app.toggle_popover(None),
             _ => {}
         }

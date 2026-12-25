@@ -10,6 +10,8 @@ use std::path::{Path, PathBuf};
 pub enum Scope {
     Global,
     Project,
+    /// Not a directory: measured and cleaned by its own tool (Docker images, build cache).
+    Native,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -97,11 +99,16 @@ impl Snapshot {
         m
     }
 
+    /// Every repository, submodule and worktree the last walk passed.
+    pub fn repo_paths(&self) -> Vec<PathBuf> {
+        self.projects.iter().filter(|p| p.git).map(|p| p.path.clone()).collect()
+    }
+
     /// Project root → entries inside it, largest project first. Global caches are keyed by `None`.
     pub fn by_project(&self) -> Vec<(Option<PathBuf>, u64, Vec<&Entry>)> {
         let mut m: BTreeMap<Option<PathBuf>, Vec<&Entry>> = BTreeMap::new();
         for e in self.sorted() {
-            let key = if e.scope == Scope::Global { None } else { e.project.clone() };
+            let key = if e.scope == Scope::Project { e.project.clone() } else { None };
             m.entry(key).or_default().push(e);
         }
         let mut v: Vec<_> = m.into_iter().map(|(k, es)| (k, es.iter().map(|e| e.size).sum::<u64>(), es)).collect();

@@ -38,8 +38,12 @@ measures them all in seconds, keeps the result live with file system events, and
 - **Menu bar, live.** The menu bar title always shows how much you can free (or your free disk space).
   - **Right-click → tree mode:** a native menu with *Largest caches*, *By Project* (project → caches) and *By Category*.
     Every cache has *Delete*, *Reveal in Finder* and *Copy Path*; every project and category has *Clean all safe caches*.
-  - **Left-click → dashboard mode:** a popover with a disk gauge, search, category filters, three views
-    (Largest / Projects tree / Categories), multi-select and a one-click trash button on every row.
+  - **Left-click → dashboard mode:** a sortable table of caches, projects or git repositories. Click a row to select it,
+    shift-click for a range, or take *Safe*, *Unused 30 days* or *Over 1 GB* in one click. Works from the keyboard too:
+    arrows, space, ⌘A, ⌫, ⌘F, ⌘1–3.
+  - **Undo.** A delete from the menu or the dashboard waits 5 seconds before it touches the disk; ⌘Z or *Undo* cancels it.
+- **Git at a glance.** Every repository, submodule and worktree with uncommitted files, commits no remote has, and stashes,
+  without visiting each project. Results are cached and updated live; devblob only reads, it never writes to a repository.
 - **Live Dock icon**, like Activity Monitor: a ring gauge of disk usage with the freeable part highlighted, the
   reclaimable amount in seven-segment digits, per-category bars and a spinner while scanning. A badge appears when the disk
   is almost full. Turn it off from the menu (*Live Icon in Dock*).
@@ -57,9 +61,12 @@ measures them all in seconds, keeps the result live with file system events, and
     when the folder is itself a source tree.
   - Every entry is **re-validated right before deletion**; repositories, `$HOME` and shallow paths are refused.
   - Entries are tagged **safe**, **caution** (toolchains, venvs, Maven repo – regenerable but costly) or **report-only**
-    (Docker VM disks, Ollama/LM Studio models – shown with the native command to clean them, never deleted by devblob).
-  - The toolchain you are using is never offered: the active `rustup` toolchain and the active xlang `xlc`/`std`
-    from `~/.xlang/toolchain.toml` are skipped.
+    (VM disks, Docker volumes, Ollama/LM Studio models, AI agent sessions, Xcode archives – shown with the native command to
+    clean them where there is one, never deleted by devblob).
+  - Directories that hold logins are out of reach: only the model folders of `~/.cache/huggingface`, not its token.
+  - Other file systems and `~/OrbStack` (live container files) are never walked.
+  - The toolchain you are using is never offered: the active `rustup` toolchain, the global `pyenv`/`rbenv` version and the
+    active xlang `xlc`/`std` from `~/.xlang/toolchain.toml` are skipped.
 - **Instant deletes.** The folder is renamed away (space appears at once in the UI) and purged in the background; an
   interrupted purge is resumed on next start. Optional *move to Trash* mode.
 - **A real service.** `devblob service install` registers a LaunchAgent; the CLI talks to the running daemon over a Unix
@@ -78,15 +85,19 @@ measures them all in seconds, keeps the result live with file system events, and
 | ⚙️ C / C++ / CMake / Ninja / Meson | `build/ out/ _build/` (+`CMakeLists.txt`/`meson.build`), `cmake-build-*`, any tree with `CMakeCache.txt` or `build.ninja`+`.ninja_log`, clangd/ccls indexes | ccache, Conan, vcpkg, CPM, clangd |
 | 🟣 C# / .NET | `bin/ obj/` (+`*.csproj`/`*.fsproj`/`*.vbproj`) | `~/.nuget/packages`, NuGet HTTP cache |
 | 🍺 Homebrew | | `~/Library/Caches/Homebrew`, logs |
-| 📦 Node / JS | `node_modules`, `.next`, `.nuxt`, `.turbo`, `.svelte-kit`, `.parcel-cache`, `.angular`, `.expo`, `.vercel`, `.wrangler`, `dist/` | npm, npx, pnpm, Yarn, Bun, Deno, node-gyp, Electron, Playwright, Puppeteer, Cypress |
+| 📦 Node / JS | `node_modules`, `.next`, `.nuxt`, `.turbo`, `.svelte-kit`, `.parcel-cache`, `.angular`, `.vercel/output`, `.wrangler/tmp`, `dist/` | npm, npx, pnpm, Yarn, Bun, Deno, node-gyp, Electron, Playwright, Puppeteer, Cypress |
 | 🐍 Python | `__pycache__`, `.venv`, `.pytest_cache`, `.mypy_cache`, `.ruff_cache`, `.tox` | pip, uv, Poetry, Conda, pre-commit |
 | 🐹 Go | | build cache, module cache |
 | ☕ JVM | Gradle `build/` & `.gradle`, Maven/sbt `target/` | Gradle caches & wrappers, Maven, Coursier, Ivy, Kotlin/Native |
 | 🍎 Xcode / Swift | `.build/` (+`Package.swift`), `DerivedData`, `Pods/` | DerivedData, Archives, DeviceSupport, CoreSimulator caches, SwiftPM, CocoaPods, Carthage |
-| 📱 Android / Flutter | `.dart_tool`, Flutter `build/` | Android SDK cache, system images, pub cache |
-| 🧠 ML · 📝 Editors · 🐳 Containers | | Hugging Face, PyTorch, Ollama, LM Studio · JetBrains, VS Code, Cursor, Zed · Docker, OrbStack, Colima |
+| 📱 Android / Flutter / Expo | `.dart_tool`, Flutter `build/`, `.cxx`, `.expo` | Android SDK cache, system images, NDK, emulators, pub cache, Expo |
+| 🐳 Containers | | Docker build cache, unused images, volumes · OrbStack, Lima, Colima, Podman, Apple `container`, Rancher, Vagrant |
+| ☁️ Cloud / Infra | `.terraform`, `.terragrunt-cache`, `cdk.out`, `.serverless`, `.aws-sam` | kubectl, Helm, minikube, Pulumi, Trivy, act |
+| 🧠 ML · 🤖 AI agents | | Hugging Face, PyTorch, Whisper, Ollama, LM Studio, Unsloth · Claude, Codex, opencode, Cursor agent |
+| 📝 Editors · 🎮 Game engines | Unity `Library/`, Unreal `Intermediate/`, `.godot` | JetBrains, VS Code, Cursor, Windsurf, Kiro, Zed · Unity, Unreal, Godot |
 
-Also: Zig, Haskell, Elixir, OCaml, Terraform, Bazel, Composer, RubyGems. Add your own in the config (`extra`).
+Also: Zig, Nim, Crystal, PlatformIO, Haskell, Elixir, Gleam, OCaml, Elm, Scala, Clojure, R, Julia, Solidity, Bazel, Composer,
+RubyGems, mise, asdf, nvm. Add your own in the config (`extra`).
 
 ## Install
 
@@ -124,6 +135,8 @@ devblob projects             projects ranked by cache size (+ .git size)
 devblob clean <id|path>…     delete (asks first; -y to skip, --dry-run, --trash)
 devblob clean -p hsrcpay              every safe cache of a project
 devblob clean -c node --older-than 30 every node_modules untouched for 30 days
+devblob git                  repositories with uncommitted, unpushed or stashed work
+devblob git web              changed files and unpushed commits of a match (--all, -v, --fresh, --json)
 devblob tools                installed dev tools and how much their caches take
 devblob rules                every rule devblob uses
 devblob status               daemon / service / paths
@@ -146,15 +159,17 @@ rescan_interval = 10800            # seconds between full rescans
 watch = true                       # FSEvents live updates
 dock = true                        # live Dock icon
 menubar_title = "reclaimable"      # "reclaimable" | "free" | "none"
-confirm_delete = false             # one-click delete from the menu/popover
+confirm_delete = false             # also ask before a delete from the menu/dashboard
 use_trash = false                  # move to Trash instead of deleting
+git = true                         # track uncommitted and unpushed work
+editor = ""                        # app for "Open in editor"; empty = first known one installed
 
 [[extra]]
 path = "~/work/big-cache"
 label = "My tool cache"
 ```
 
-Files: `state.json` (last known state), `widget.json` (widget data), `devblob.sock` (daemon socket) in the same folder;
+Files: `state.json` (last known state), `git.json` (repository states), `widget.json` (widget data), `devblob.sock` (daemon socket) in the same folder;
 logs in `~/Library/Logs/devblob/`.
 
 ## How it works
@@ -172,12 +187,28 @@ logs in `~/Library/Logs/devblob/`.
   WidgetKit extension (Swift) ── reads widget.json
 ```
 
-- `src/rules.rs` – the catalogue (global, project and content rules, active-toolchain resolvers)
+- `src/rules/providers/` – the catalogue, one file per ecosystem
+- `src/rules/` – rule types, matching, the provider builder, active-toolchain resolvers
+- `src/git.rs` – repository states and their cache
 - `src/scanner.rs` – parallel discovery walk and parallel disk-usage measurement
 - `src/daemon.rs` – engine, scheduler, FSEvents handling, IPC server
 - `src/clean.rs` – validation, detach-then-purge deletion
 - `src/ui/` – menu bar, popover dashboard, Dock tile renderer
 - `widget/` – WidgetKit extension, built with `swiftc` by `scripts/bundle.sh`
+
+### Adding a tool
+
+Add a `Provider` to the file of its ecosystem in `src/rules/providers/`; the scanner, CLI, menu and dashboard pick it up:
+
+```rust
+Provider::new("Zig", Other)
+    .bins(["zig"])
+    .rule(cache("zig-cache", "Zig global cache", [".cache/zig"]))
+    .rule(artifact("zig-project", "Zig cache", [".zig-cache", "zig-out"]).near([File("build.zig")])),
+```
+
+`cache` is a fixed folder under `~`, `artifact` a folder inside projects, `tree` a build tree known by its contents, `native`
+space only the tool can measure and free. Add `.caution()`, `.report_only()` or `.hint("command")` where they apply.
 
 ## Releases
 

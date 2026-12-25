@@ -27,6 +27,10 @@ pub struct Config {
     pub confirm_delete: bool,
     /// Move to the Trash instead of deleting (slower, but undoable).
     pub use_trash: bool,
+    /// Track uncommitted and unpushed work in every repository found.
+    pub git: bool,
+    /// App that opens a repository ("Zed", "Visual Studio Code"); empty picks the first one installed.
+    pub editor: String,
     /// Extra global cache directories: `{ path = "~/foo/cache", label = "Foo" }`.
     pub extra: Vec<ExtraCache>,
 }
@@ -58,6 +62,8 @@ impl Default for Config {
             menubar_title: "reclaimable".into(),
             confirm_delete: false,
             use_trash: false,
+            git: true,
+            editor: String::new(),
             extra: vec![],
         }
     }
@@ -107,6 +113,11 @@ pub fn config_path() -> PathBuf {
 
 pub fn state_path() -> PathBuf {
     data_dir().join("state.json")
+}
+
+/// Last known state of every git repository.
+pub fn git_path() -> PathBuf {
+    data_dir().join("git.json")
 }
 
 /// Small summary read by the WidgetKit extension.

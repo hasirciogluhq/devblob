@@ -15,7 +15,7 @@ pub fn load() -> Snapshot {
         .unwrap_or_default()
 }
 
-fn write_atomic(path: &Path, bytes: &[u8]) -> anyhow::Result<()> {
+pub fn write_atomic(path: &Path, bytes: &[u8]) -> anyhow::Result<()> {
     fs::create_dir_all(data_dir())?;
     let tmp = path.with_extension("tmp");
     fs::write(&tmp, bytes)?;

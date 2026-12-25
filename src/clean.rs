@@ -6,7 +6,7 @@
 //! that stopped being a cache.
 
 use crate::config::data_dir;
-use crate::model::{Entry, home, now};
+use crate::model::{Entry, Scope, home, now};
 use crate::rules::{RuleSet, Safety};
 use crate::scanner::still_matches;
 use anyhow::{Context, Result, bail};
@@ -63,9 +63,11 @@ pub fn detach(rules: &RuleSet, e: &Entry, use_trash: bool) -> Result<PathBuf> {
         parent.join(format!(".devblob-trash-{}-{}", e.id, now()))
     };
 
-    if fs::rename(&e.path, &target).is_err() {
-        // Different volume (Trash) or a busy directory: delete in place instead.
-        return Ok(e.path.clone());
+    if let Err(err) = fs::rename(&e.path, &target) {
+        if use_trash {
+            bail!("could not move {} to the Trash ({err}); nothing was deleted", e.path.display());
+        }
+        return Ok(e.path.clone()); // delete in place instead
     }
     if e.keep_root {
         let _ = fs::create_dir_all(&e.path);
@@ -107,16 +109,36 @@ fn make_writable(p: &Path) {
     }
 }
 
+impl CleanResult {
+    pub fn new(e: &Entry, freed: Result<u64>) -> Self {
+        let (freed, error) = match freed {
+            Ok(n) => (n, None),
+            Err(err) => (0, Some(format!("{err:#}"))),
+        };
+        CleanResult { id: e.id.clone(), path: e.path.clone(), freed, ok: error.is_none(), error }
+    }
+}
+
+/// Free a native entry with its tool's own command, looked up by rule id. Returns the bytes freed.
+pub fn free_native(rules: &RuleSet, e: &Entry, use_trash: bool) -> Result<u64> {
+    if use_trash {
+        bail!("{} cannot go to the Trash; to delete it for good run: {}", e.label, e.hint.as_deref().unwrap_or("its own tool"));
+    }
+    rules.natives().find(|r| r.meta.id == e.rule).with_context(|| format!("no rule named {}", e.rule))?.free()
+}
+
 /// Detach + purge in one go (CLI).
 pub fn clean_now(rules: &RuleSet, e: &Entry, use_trash: bool) -> CleanResult {
-    let r = detach(rules, e, use_trash).and_then(|p| if e.keep_root && p == e.path { clear_contents(&p) } else { purge(&p) });
-    CleanResult {
-        id: e.id.clone(),
-        path: e.path.clone(),
-        freed: if r.is_ok() { e.size } else { 0 },
-        ok: r.is_ok(),
-        error: r.err().map(|e| format!("{e:#}")),
-    }
+    let freed = match e.scope {
+        Scope::Native => free_native(rules, e, use_trash),
+        _ => detach(rules, e, use_trash).and_then(|p| purge_detached(e, &p)).map(|()| e.size),
+    };
+    CleanResult::new(e, freed)
+}
+
+/// Finish what `detach` started. When it could not move the directory, `p` is still the entry itself.
+pub fn purge_detached(e: &Entry, p: &Path) -> Result<()> {
+    if e.keep_root && p == e.path { clear_contents(p) } else { purge(p) }
 }
 
 fn clear_contents(p: &Path) -> Result<()> {

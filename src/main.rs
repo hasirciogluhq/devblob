@@ -6,6 +6,7 @@
 mod clean;
 mod config;
 mod daemon;
+mod git;
 mod ipc;
 mod model;
 mod rules;
@@ -14,6 +15,7 @@ mod service;
 mod store;
 #[cfg(target_os = "macos")]
 mod ui;
+mod util;
 
 use anyhow::{Result, bail};
 use clap::{Parser, Subcommand};
@@ -61,6 +63,8 @@ enum Cmd {
     /// Delete caches by id or path, or by filter.
     #[command(alias = "rm")]
     Clean(CleanArgs),
+    /// Uncommitted changes and unpushed commits in every repository, submodule and worktree.
+    Git(GitArgs),
     /// Daemon and service status.
     Status,
     /// Developer tools found on this Mac and the caches devblob knows for them.
@@ -112,6 +116,23 @@ struct ListArgs {
     /// Rescan before listing.
     #[arg(long)]
     fresh: bool,
+}
+
+#[derive(clap::Args)]
+struct GitArgs {
+    /// Only repositories whose path contains this; a single match also lists files and commits.
+    filter: Option<String>,
+    /// Also list repositories with nothing to commit or push.
+    #[arg(short, long)]
+    all: bool,
+    /// List changed files and unpushed commits.
+    #[arg(short, long)]
+    verbose: bool,
+    /// Ask git about every repository again instead of using the live cache.
+    #[arg(long)]
+    fresh: bool,
+    #[arg(long)]
+    json: bool,
 }
 
 #[derive(clap::Args)]
@@ -251,7 +272,7 @@ fn cmd_list(a: ListArgs) -> Result<()> {
     let s = snapshot(a.fresh)?;
     let mut es: Vec<&Entry> = Vec::new();
     for e in s.sorted() {
-        if a.global && e.scope != Scope::Global || a.projects_only && e.scope != Scope::Project {
+        if a.global && e.scope == Scope::Project || a.projects_only && e.scope != Scope::Project {
             continue;
         }
         if matches_filters(e, &a.category, &a.project)? {
@@ -361,7 +382,11 @@ fn cmd_clean(a: CleanArgs) -> Result<()> {
             if !matches_filters(e, &a.category, &a.project)? || picked.iter().any(|p| p.id == e.id) {
                 continue;
             }
-            if cutoff.is_some_and(|c| e.newest > c) || e.safety == Safety::ReportOnly || e.safety == Safety::Caution && !a.include_caution {
+            // `newest` is 0 when nobody knows the age (Docker): that is not "old".
+            if cutoff.is_some_and(|c| e.newest == 0 || e.newest > c)
+                || e.safety == Safety::ReportOnly
+                || e.safety == Safety::Caution && !a.include_caution
+            {
                 continue;
             }
             picked.push(e.clone());
@@ -384,7 +409,7 @@ fn cmd_clean(a: CleanArgs) -> Result<()> {
     }
     let ids: Vec<String> = picked.iter().map(|e| e.id.clone()).collect();
     let results = if ipc::daemon_running().is_some() && !a.trash {
-        ipc::request(&ipc::Request::Clean { ids }, Duration::from_secs(600))?.cleaned.unwrap_or_default()
+        ipc::request(&ipc::Request::Clean { ids }, Duration::from_secs(700))?.cleaned.unwrap_or_default()
     } else {
         let rules = RuleSet::new();
         let mut st = store::load();
@@ -410,28 +435,97 @@ fn cmd_clean(a: CleanArgs) -> Result<()> {
     Ok(())
 }
 
-fn which(bin: &str) -> Option<String> {
-    let path = std::env::var("PATH").unwrap_or_default();
-    let extra = ["/opt/homebrew/bin", "/usr/local/bin", "~/.cargo/bin", "~/.local/bin", "~/.bun/bin"];
-    path.split(':')
-        .map(String::from)
-        .chain(extra.iter().map(|s| model::expand_tilde(s).display().to_string()))
-        .map(|d| std::path::Path::new(&d).join(bin))
-        .find(|p| p.is_file())
-        .map(|p| p.display().to_string())
-}
-
 fn cmd_tools() -> Result<()> {
     let s = store::load();
-    for t in rules::TOOLS {
-        let found: Vec<String> = t.bins.iter().filter_map(|b| which(b)).collect();
-        let size: u64 = s.entries.iter().filter(|e| t.rules.contains(&e.rule.as_str())).map(|e| e.size).sum();
-        let mark = if found.is_empty() { paint("2", "·") } else { paint("32", "✓") };
+    for t in &RuleSet::new().providers {
+        let found = t.bins.iter().find_map(|b| util::which(b));
+        let ids: Vec<&str> = t.rule_ids().collect();
+        let size: u64 = s.entries.iter().filter(|e| ids.contains(&e.rule.as_str())).map(|e| e.size).sum();
+        let (mark, place) = match &found {
+            Some(p) => (paint("32", "✓"), pretty_path(p)),
+            None if size > 0 => (paint("33", "•"), "not on PATH, but its files are here".into()),
+            None => (paint("2", "·"), "not installed".into()),
+        };
         println!(
-            "{mark} {:<36} {:>9}  {}",
+            "{mark} {} {:<54} {:>9}  {}",
+            t.category.emoji(),
             t.name,
             if size > 0 { human(size) } else { "-".into() },
-            paint("2", &found.first().cloned().unwrap_or_else(|| "not installed".into()))
+            paint("2", &place)
+        );
+    }
+    Ok(())
+}
+
+/// Repository states: from the daemon when it runs (kept live), else from git itself.
+fn git_snapshot(fresh: bool) -> Result<git::GitSnapshot> {
+    if ipc::daemon_running().is_some()
+        && let Some(g) = ipc::request(&ipc::Request::Git { fresh }, Duration::from_secs(300))?.git
+        && !g.repos.is_empty()
+    {
+        return Ok(g);
+    }
+    let g = git::GitSnapshot::scan(&snapshot(false)?.repo_paths(), &git::GitSnapshot::load());
+    g.save()?;
+    Ok(g)
+}
+
+/// `3 staged, 2 modified, 1 new`
+fn change_text(t: &git::Tree) -> String {
+    let parts = [(t.conflicts, "conflicts"), (t.staged, "staged"), (t.modified, "modified"), (t.untracked, "new")];
+    parts.iter().filter(|(n, _)| *n > 0).map(|(n, w)| format!("{n} {w}")).collect::<Vec<_>>().join(", ")
+}
+
+fn cmd_git(a: GitArgs) -> Result<()> {
+    let g = git_snapshot(a.fresh)?;
+    let q = a.filter.as_deref().unwrap_or("").to_lowercase();
+    let matching = |r: &&git::Repo| q.is_empty() || pretty_path(&r.path).to_lowercase().contains(&q);
+    let repos: Vec<&git::Repo> = g.repos.iter().filter(matching).filter(|r| a.all || !q.is_empty() || r.needs_attention()).collect();
+    if a.json {
+        println!("{}", serde_json::to_string_pretty(&repos)?);
+        return Ok(());
+    }
+    let count = |f: fn(&git::Repo) -> bool| g.repos.iter().filter(|r| f(r)).count();
+    println!(
+        "{}  {} repositories · {} with uncommitted changes · {} with unpushed commits · checked {}\n",
+        paint("1", "devblob git"),
+        g.repos.len(),
+        paint("1;33", &count(|r| r.tree.changed > 0).to_string()),
+        paint("1;36", &count(|r| r.commits.unpushed > 0).to_string()),
+        ago(g.scanned_at)
+    );
+    for r in &repos {
+        let kind = match r.kind {
+            git::RepoKind::Repo => "",
+            git::RepoKind::Submodule => " (submodule)",
+            git::RepoKind::Worktree => " (worktree)",
+        };
+        println!("{}{}  {}", paint("1", &pretty_path(&r.path)), paint("2", kind), paint("35", &r.branch_label()));
+        if let Some(e) = &r.error {
+            println!("   {}", paint("31", e));
+        }
+        if r.tree.changed > 0 {
+            println!("   {}", paint("33", &format!("{} uncommitted: {}", r.tree.changed, change_text(&r.tree))));
+        }
+        if r.commits.unpushed > 0 {
+            let why = if r.commits.has_remote { "" } else { " (no remote)" };
+            println!("   {}", paint("36", &format!("{} unpushed{why}", r.commits.unpushed)));
+        }
+        if r.tree.behind > 0 {
+            println!("   {}", paint("2", &format!("{} behind {}", r.tree.behind, r.tree.upstream.as_deref().unwrap_or("upstream"))));
+        }
+        if r.tree.stashes > 0 {
+            println!("   {}", paint("2", &format!("{} stashed", r.tree.stashes)));
+        }
+        if a.verbose || !q.is_empty() && repos.len() == 1 {
+            r.tree.files.iter().for_each(|f| println!("     {} {}", paint("33", &f.code), f.path));
+            r.commits.list.iter().for_each(|c| println!("     {} {}  {}", paint("36", &c.hash), c.subject, paint("2", &ago(c.time))));
+        }
+    }
+    if repos.is_empty() {
+        println!(
+            "{}",
+            if q.is_empty() { "Everything is committed and pushed.".to_string() } else { format!("No repository matches '{q}'.") }
         );
     }
     Ok(())
@@ -439,28 +533,21 @@ fn cmd_tools() -> Result<()> {
 
 fn cmd_rules() {
     let r = RuleSet::new();
+    let line = |m: &rules::Meta, what: String| {
+        println!("  {:<22} {} {:<34} {what}{}", m.id, m.category.emoji(), m.label, safety_tag(m.safety));
+    };
     println!("{}", paint("1", "Global caches (fixed locations under ~)"));
-    for g in &r.globals {
-        println!("  {:<22} {} {:<34} ~/{}{}", g.id, g.category.emoji(), g.label, g.paths.join(", ~/"), safety_tag(g.safety));
-    }
+    r.globals().for_each(|g| line(&g.meta, format!("~/{}", g.paths.join(", ~/"))));
     println!("\n{}", paint("1", "Project caches (directory name + marker in the parent)"));
-    for p in &r.projects {
+    for p in r.projects() {
         let names = if let Some(pre) = p.prefix { format!("{pre}*") } else { p.names.join(" ") };
-        let markers: Vec<String> = p
-            .markers
-            .iter()
-            .map(|m| match m {
-                rules::Marker::File(f) => f.to_string(),
-                rules::Marker::Ext(e) => format!("*.{e}"),
-                rules::Marker::Any => "any".into(),
-            })
-            .collect();
-        println!("  {:<22} {} {:<34} {}  ⟵ {}{}", p.id, p.category.emoji(), p.label, names, markers.join(" | "), safety_tag(p.safety));
+        let markers: Vec<String> = p.markers.iter().map(|m| m.to_string()).collect();
+        line(&p.meta, format!("{names}  ⟵ {}", if markers.is_empty() { "any".into() } else { markers.join(" | ") }));
     }
     println!("\n{}", paint("1", "Build trees recognised by content"));
-    for c in &r.contents {
-        println!("  {:<22} {} {:<34} contains {}", c.id, c.category.emoji(), c.label, c.all_of.join(" + "));
-    }
+    r.contents().for_each(|c| line(&c.meta, format!("contains {}", c.all_of.join(" + "))));
+    println!("\n{}", paint("1", "Measured and cleaned by the tool itself"));
+    r.natives().for_each(|n| line(&n.meta, format!("{} {}", n.bin, n.measure.join(" "))));
 }
 
 fn cmd_status() -> Result<()> {
@@ -510,6 +597,7 @@ fn main() -> Result<()> {
         Some(Cmd::Projects { top }) => cmd_projects(top),
         Some(Cmd::Clean(a)) => cmd_clean(a),
         Some(Cmd::Status) => cmd_status(),
+        Some(Cmd::Git(a)) => cmd_git(a),
         Some(Cmd::Tools) => cmd_tools(),
         Some(Cmd::Rules) => {
             cmd_rules();
@@ -569,7 +657,8 @@ fn run_ui() -> Result<()> {
 
 #[cfg(target_os = "macos")]
 fn report_html(s: &Snapshot) -> Result<String> {
-    Ok(ui::report_html(s))
+    let git = if config::Config::load().git { Some(git_snapshot(false)?) } else { None };
+    Ok(ui::report_html(s, git.as_ref()))
 }
 
 #[cfg(target_os = "macos")]

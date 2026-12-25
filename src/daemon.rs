@@ -2,16 +2,17 @@
 
 use crate::clean::{self, CleanResult};
 use crate::config::{Config, data_dir, socket_path};
+use crate::git::GitSnapshot;
 use crate::ipc::{Request, Response};
-use crate::model::{Snapshot, disk_info, home, now};
+use crate::model::{Entry, Scope, Snapshot, disk_info, home, now};
 use crate::rules::RuleSet;
-use crate::scanner::{self, dir_size};
+use crate::scanner::{self, Limits, dir_size};
 use crate::store;
 use crossbeam_channel::{Receiver, RecvTimeoutError, Sender, unbounded};
 use notify::{RecursiveMode, Watcher};
 use parking_lot::{Mutex, RwLock};
 use rayon::prelude::*;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::io::{BufRead, BufReader, Write};
 use std::os::unix::net::UnixListener;
 use std::path::{Path, PathBuf};
@@ -25,6 +26,8 @@ pub struct Engine {
     pub cfg: RwLock<Config>,
     pub rules: RuleSet,
     pub snap: RwLock<Snapshot>,
+    pub git: RwLock<GitSnapshot>,
+    git_lock: Mutex<()>,
     on_change: RwLock<Option<ChangeHook>>,
     scan_lock: Mutex<()>,
     rescan_now: (Sender<()>, Receiver<()>),
@@ -45,6 +48,8 @@ impl Engine {
             cfg: RwLock::new(Config::load()),
             rules: RuleSet::new(),
             snap: RwLock::new(snap),
+            git: RwLock::new(GitSnapshot::load()),
+            git_lock: Mutex::new(()),
             on_change: RwLock::new(None),
             scan_lock: Mutex::new(()),
             rescan_now: unbounded(),
@@ -62,9 +67,7 @@ impl Engine {
             s.updated_at = now();
         }
         let _ = store::save(&self.snap.read());
-        if let Some(f) = self.on_change.read().as_ref() {
-            f();
-        }
+        self.notify_ui();
     }
 
     pub fn snapshot(&self) -> Snapshot {
@@ -73,14 +76,12 @@ impl Engine {
 
     /// Full rescan (blocking). Concurrent calls coalesce.
     pub fn rescan(&self) {
-        let Some(_g) = self.scan_lock.try_lock() else {
+        let Some(running) = self.scan_lock.try_lock() else {
             let _g = self.scan_lock.lock(); // wait for the running one
             return;
         };
         self.snap.write().scanning = true;
-        if let Some(f) = self.on_change.read().as_ref() {
-            f();
-        }
+        self.notify_ui();
         let cfg = self.cfg.read().clone();
         let prev = self.snapshot();
         let t = Instant::now();
@@ -93,8 +94,15 @@ impl Engine {
             crate::model::human(next.reclaimable()),
             t.elapsed().as_secs_f32()
         ));
-        *self.snap.write() = next;
+        {
+            let mut s = self.snap.write();
+            // What was deleted while the scan ran must not come back with it.
+            next.entries.retain(|e| prev.find(&e.id).is_none() || s.find(&e.id).is_some());
+            *s = next;
+        }
         self.changed();
+        drop(running); // the watcher waits for scans, not for git
+        self.refresh_git();
     }
 
     pub fn request_rescan(&self) {
@@ -110,55 +118,75 @@ impl Engine {
         };
         let mut results = Vec::new();
         for e in entries {
-            match clean::detach(&self.rules, &e, use_trash) {
-                Ok(detached) => {
-                    log(format!("clean: {} ({})", e.path.display(), crate::model::human(e.size)));
-                    let me = self.clone();
-                    let keep_root = e.keep_root;
-                    let orig = e.path.clone();
-                    std::thread::spawn(move || {
-                        let r = if keep_root && detached == orig {
-                            // Could not rename: empty the directory in place.
-                            std::fs::read_dir(&orig)
-                                .map(|rd| {
-                                    for c in rd.flatten() {
-                                        let p = c.path();
-                                        let _ = if p.is_dir() { clean::purge(&p) } else { std::fs::remove_file(&p).map_err(Into::into) };
-                                    }
-                                })
-                                .map_err(anyhow::Error::from)
-                        } else {
-                            clean::purge(&detached)
-                        };
-                        if let Err(err) = r {
-                            log(format!("purge failed: {err:#}"));
-                        }
-                        me.snap.write().disk = disk_info(&home());
-                        me.changed();
-                    });
-                    {
-                        let mut s = self.snap.write();
-                        s.entries.retain(|x| x.id != e.id);
-                        s.reclaimed_total += e.size;
-                    }
-                    results.push(CleanResult { id: e.id.clone(), path: e.path.clone(), freed: e.size, ok: true, error: None });
-                }
-                Err(err) => results.push(CleanResult {
-                    id: e.id.clone(),
-                    path: e.path.clone(),
-                    freed: 0,
-                    ok: false,
-                    error: Some(format!("{err:#}")),
+            let freed = match e.scope {
+                Scope::Native => clean::free_native(&self.rules, &e, use_trash),
+                _ => clean::detach(&self.rules, &e, use_trash).map(|detached| {
+                    self.purge_in_background(e.clone(), detached);
+                    e.size
                 }),
+            };
+            if let Ok(freed) = freed {
+                log(format!("clean: {} ({})", e.path.display(), crate::model::human(freed)));
+                let mut s = self.snap.write();
+                s.entries.retain(|x| x.id != e.id);
+                s.reclaimed_total += freed;
             }
+            results.push(CleanResult::new(&e, freed));
         }
         self.changed();
         results
     }
 
+    fn purge_in_background(self: &Arc<Self>, e: Entry, detached: PathBuf) {
+        let me = self.clone();
+        std::thread::spawn(move || {
+            if let Err(err) = clean::purge_detached(&e, &detached) {
+                log(format!("purge failed: {err:#}"));
+            }
+            me.snap.write().disk = disk_info(&home());
+            me.changed();
+            // git may have seen the half-deleted directory as a new file.
+            me.apply_git_events(std::iter::once(&e.path));
+        });
+    }
+
+    /// Ask git about every repository the last scan or the watcher found (blocking). Does nothing when turned off.
+    pub fn refresh_git(&self) {
+        if !self.cfg.read().git {
+            return;
+        }
+        let _g = self.git_lock.lock();
+        let cfg = self.cfg.read().clone();
+        let limits = Limits::new(&self.rules, &cfg);
+        let mut paths = self.snap.read().repo_paths();
+        let prev = self.git.read().clone();
+        let known: HashSet<PathBuf> = paths.iter().cloned().collect();
+        paths.extend(prev.repos.iter().map(|r| &r.path).filter(|p| !known.contains(*p) && limits.allows(p)).cloned());
+        let next = GitSnapshot::scan(&paths, &prev);
+        log(format!("git: {} repositories in {} ms", next.repos.len(), next.duration_ms));
+        self.store_git(next);
+    }
+
+    fn store_git(&self, next: GitSnapshot) {
+        if let Err(e) = next.save() {
+            log(format!("save git state: {e:#}"));
+        }
+        *self.git.write() = next;
+        self.notify_ui();
+    }
+
+    fn notify_ui(&self) {
+        if let Some(f) = self.on_change.read().as_ref() {
+            f();
+        }
+    }
+
     /// Start every background thread. Returns immediately.
     pub fn start(self: &Arc<Self>) {
         clean::purge_leftovers();
+        // Files may have changed while devblob was not running.
+        let me = self.clone();
+        std::thread::spawn(move || me.refresh_git());
         self.spawn_scheduler();
         if self.cfg.read().watch {
             self.spawn_watcher();
@@ -255,7 +283,7 @@ impl Engine {
                                 first = Instant::now();
                             }
                             let s = p.to_string_lossy();
-                            if !s.contains("/.git/") && !s.contains(".devblob-trash-") && !p.starts_with(&ignore_prefix) {
+                            if !s.contains("/.git/objects/") && !s.contains(".devblob-trash-") && !p.starts_with(&ignore_prefix) {
                                 pending.insert(p);
                             }
                             // Keep collecting while a burst (npm install) is going on, up to 10 s.
@@ -266,24 +294,51 @@ impl Engine {
                         Err(RecvTimeoutError::Timeout) => {}
                         Err(RecvTimeoutError::Disconnected) => return,
                     }
-                    if !pending.is_empty() {
+                    // A running scan would overwrite what is found now: keep the batch until it is done.
+                    if !pending.is_empty() && !me.scan_lock.is_locked() {
                         let batch: Vec<PathBuf> = pending.drain().collect();
-                        me.apply_fs_events(&batch);
+                        let (git, files): (Vec<_>, Vec<_>) = batch.iter().cloned().partition(|p| p.to_string_lossy().contains("/.git/"));
+                        me.apply_fs_events(&files);
+                        me.apply_git_events(files.iter().chain(&git));
                     }
                 }
             })
             .expect("spawn watcher");
     }
 
+    /// Re-read the repositories these paths belong to. Build output does not count as a change.
+    fn apply_git_events<'a>(&self, paths: impl Iterator<Item = &'a PathBuf>) {
+        if !self.cfg.read().git {
+            return;
+        }
+        let limits = Limits::new(&self.rules, &self.cfg.read().clone());
+        // One lock at a time: the UI thread reads both too.
+        let paths: Vec<&PathBuf> = {
+            let s = self.snap.read();
+            paths.filter(|p| !s.entries.iter().any(|e| p.starts_with(&e.path))).collect()
+        };
+        let mut dirty: HashSet<PathBuf> = {
+            let git = self.git.read();
+            paths.into_iter().flat_map(|p| git.touched_by(p)).collect()
+        };
+        dirty.retain(|repo| limits.allows(repo));
+        if dirty.is_empty() {
+            return;
+        }
+        let _g = self.git_lock.lock();
+        let mut next = self.git.read().clone();
+        if next.refresh(&dirty) {
+            self.store_git(next);
+        }
+    }
+
     /// Turn raw FSEvents paths into: re-measured entries, new entries, removed entries.
     fn apply_fs_events(&self, paths: &[PathBuf]) {
-        if self.scan_lock.is_locked() {
-            return; // a full scan will see it anyway
-        }
-        let (mut dirty, mut new_dirs): (HashSet<PathBuf>, HashSet<PathBuf>) = (HashSet::new(), HashSet::new());
+        // Each new path contributes its possible cache directories, outermost first.
+        let (mut dirty, mut new_dirs): (HashSet<PathBuf>, HashSet<Vec<PathBuf>>) = (HashSet::new(), HashSet::new());
         {
-            let s = self.snap.read();
             let roots = self.cfg.read().root_paths();
+            let s = self.snap.read();
             for p in paths {
                 if let Some(e) = s.entries.iter().find(|e| p.starts_with(&e.path)) {
                     dirty.insert(e.path.clone());
@@ -292,35 +347,34 @@ impl Engine {
                 if !roots.iter().any(|r| p.starts_with(r)) {
                     continue;
                 }
-                // Topmost ancestor that could be a cache dir (`.../node_modules/x/y` → `.../node_modules`).
-                let mut cand: Option<&Path> = None;
-                for a in p.ancestors() {
-                    if roots.iter().any(|r| a == r) {
-                        break;
-                    }
-                    if let Some(n) = a.file_name()
-                        && self.rules.is_candidate_name(&n.to_string_lossy())
-                    {
-                        cand = Some(a);
-                    }
+                // `.../node_modules/x/dist/y` → `.../node_modules`, then `.../node_modules/x/dist`.
+                let below_root = p.ancestors().take_while(|a| !roots.iter().any(|r| a == r));
+                let mut cands: Vec<PathBuf> = below_root
+                    .filter(|a| a.file_name().is_some_and(|n| self.rules.is_candidate_name(&n.to_string_lossy())))
+                    .map(Path::to_path_buf)
+                    .collect();
+                cands.reverse();
+                if p.file_name().is_some_and(|n| n == "CMakeCache.txt" || n == "build.ninja") {
+                    cands.extend(p.parent().map(Path::to_path_buf));
                 }
-                if let Some(c) = cand {
-                    new_dirs.insert(c.to_path_buf());
-                } else if p.file_name().is_some_and(|n| n == "CMakeCache.txt" || n == "build.ninja")
-                    && let Some(parent) = p.parent()
-                {
-                    new_dirs.insert(parent.to_path_buf());
+                if !cands.is_empty() {
+                    new_dirs.insert(cands);
                 }
             }
         }
         if dirty.is_empty() && new_dirs.is_empty() {
             return;
         }
-        let min = self.cfg.read().min_size;
+        let cfg = self.cfg.read().clone();
+        let limits = Limits::new(&self.rules, &cfg);
         let measured: Vec<(PathBuf, Option<scanner::SizeInfo>)> =
             dirty.par_iter().map(|p| (p.clone(), if p.is_dir() { Some(dir_size(p)) } else { None })).collect();
-        let fresh: Vec<_> =
-            new_dirs.par_iter().filter_map(|d| scanner::probe(&self.rules, d)).map(|c| c.measure(None)).filter(|e| e.size >= min).collect();
+        let found: HashMap<PathBuf, scanner::Candidate> = new_dirs
+            .par_iter()
+            .filter_map(|cands| cands.iter().find_map(|d| scanner::probe(&self.rules, &limits, d)))
+            .map(|c| (c.path.clone(), c))
+            .collect();
+        let fresh: Vec<_> = found.into_par_iter().map(|(_, c)| c.measure(None)).filter(|e| e.size >= cfg.min_size).collect();
         let mut s = self.snap.write();
         let t = now();
         for (p, size) in measured {
@@ -404,6 +458,12 @@ impl Engine {
                 }
             }
             Request::Clean { ids } => Response { ok: true, cleaned: Some(self.clean(&ids)), ..Default::default() },
+            Request::Git { fresh } => {
+                if fresh {
+                    self.refresh_git();
+                }
+                Response { ok: true, git: Some(self.git.read().clone()), ..Default::default() }
+            }
             Request::Quit => {
                 self.quit.store(true, Ordering::SeqCst);
                 let _ = std::fs::remove_file(socket_path());
